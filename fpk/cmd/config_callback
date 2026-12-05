@@ -1,0 +1,7 @@
+#!/bin/bash
+# 配置变更后：重启服务让新配置生效
+set -u
+DIR="$(cd "$(dirname "$0")" && pwd)"
+"$DIR/main" stop >/dev/null 2>&1
+"$DIR/main" start >/dev/null 2>&1
+exit 0

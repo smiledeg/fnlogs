@@ -1,0 +1,20 @@
+appname=fnlogs
+version=1.1.5
+display_name=日志中心
+desc=飞牛原生「设备日志中心」：把这台 NAS 变成局域网里的 syslog 服务器，集中接收路由器、交换机、AP、摄像头、Linux 主机等外部设备的日志，长期归档并按天/按容量自动清理。内置全文检索（含中文子串）、按设备与级别筛选、实时日志流、设备自动发现与别名、关键词告警（Webhook/企业微信/钉钉/飞书/邮件）与 CSV 导出。除标准 syslog（UDP/TCP，RFC 3164 与 RFC 5424）外，还支持 HTTP 写入与共享目录日志文件监视，不需要在设备上装 agent。
+source=thirdparty
+platform=all
+
+maintainer=Noyuha
+maintainer_url=https://club.fnnas.com/
+distributor=Noyuha
+
+os_min_version=1.0.2
+
+desktop_uidir=ui
+desktop_applaunchname=fnlogs.main
+service_port=8622
+ctl_stop=true
+disable_authorization_path=true
+
+changelog=1.1.5：开发者与制作者信息改为 Noyuha（应用中心作者栏、侧栏署名同步更新），功能无变化。1.1.4：修复「压缩数据库后占用暴涨」（WAL 开启 journal_size_limit、压缩前后 checkpoint、防重入、后台自动截断）。1.1.3：静态资源带内容哈希，解决升级后界面不刷新。1.1.2：写入时改写主机名，消除同名重复设备。1.1.1：修复下载无响应与 iframe 下载被拦。1.1.0：解除导出上限、按设备拆 ZIP、设备按 MAC 归并。

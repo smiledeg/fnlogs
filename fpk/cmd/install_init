@@ -1,0 +1,17 @@
+#!/bin/bash
+# 安装前：准备运行目录，并按向导写入初始配置（不覆盖已有配置）
+set -u
+APPNAME="${TRIM_APPNAME:-fnlogs}"
+ETC="${TRIM_PKGETC:-/var/apps/$APPNAME/etc}"
+VAR="${TRIM_PKGVAR:-/var/apps/$APPNAME/var}"
+mkdir -p "$ETC" "$VAR" 2>/dev/null
+
+PORT="${wizard_port:-514}"
+RET="${wizard_ret:-30}"
+case "$PORT" in ''|*[!0-9]*) PORT=514 ;; esac
+case "$RET" in ''|*[!0-9]*) RET=30 ;; esac
+
+if [ ! -f "$ETC/config.json" ]; then
+  printf '{\n  "syslog_port": %s,\n  "retention_days": %s\n}\n' "$PORT" "$RET" > "$ETC/config.json" 2>/dev/null
+fi
+exit 0
