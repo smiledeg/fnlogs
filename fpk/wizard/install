@@ -1,0 +1,29 @@
+[
+  {
+    "stepTitle": "采集设置",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "日志中心会在这台飞牛上监听 syslog 端口，接收路由器、交换机、摄像头等外部设备的日志。标准 syslog 端口是 514（需要 root 权限，本应用已申请）。如果 514 已被其它服务占用，可以改成 5514 等高位端口，并在设备上同步修改。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_port",
+        "label": "Syslog 接收端口",
+        "initValue": "514"
+      },
+      {
+        "type": "select",
+        "field": "wizard_ret",
+        "label": "日志保留时长",
+        "initValue": "30",
+        "options": [
+          { "label": "30 天（推荐）", "value": "30" },
+          { "label": "90 天", "value": "90" },
+          { "label": "180 天", "value": "180" },
+          { "label": "永久（仅按容量上限清理）", "value": "3650" }
+        ]
+      }
+    ]
+  }
+]

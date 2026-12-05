@@ -1,0 +1,17 @@
+# 构建产物（体积大，用 Releases 分发）
+dist/
+*.fpk
+*.tgz
+fpk/app/bin/
+
+# 开发过程中的临时脚本 / 调试产物
+tools/_*.py
+tools/_*.js
+.devtest/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

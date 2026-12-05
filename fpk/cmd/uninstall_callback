@@ -1,0 +1,6 @@
+#!/bin/bash
+# 卸载后：停止残留进程；日志数据保留在 @appdata 目录，便于重装后继续使用
+set -u
+DIR="$(cd "$(dirname "$0")" && pwd)"
+"$DIR/main" stop >/dev/null 2>&1
+exit 0

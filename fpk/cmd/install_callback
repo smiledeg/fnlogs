@@ -1,0 +1,10 @@
+#!/bin/bash
+# 安装后：校准可执行位（fnpack 在部分环境会丢执行位）
+set -u
+APPNAME="${TRIM_APPNAME:-fnlogs}"
+APPDEST="${TRIM_APPDEST:-/var/apps/$APPNAME/target}"
+for b in "$APPDEST/bin/fnlogs" "$APPDEST/bin/fnlogs-arm64"; do
+  [ -f "$b" ] && chmod 755 "$b" 2>/dev/null
+done
+chmod 755 "$APPDEST" 2>/dev/null
+exit 0

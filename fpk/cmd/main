@@ -1,0 +1,87 @@
+#!/bin/bash
+# 日志中心 - 运行控制：start / stop / status
+set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+APPNAME="${TRIM_APPNAME:-fnlogs}"
+APPDEST="${TRIM_APPDEST:-/var/apps/$APPNAME/target}"
+ETC="${TRIM_PKGETC:-/var/apps/$APPNAME/etc}"
+VAR="${TRIM_PKGVAR:-/var/apps/$APPNAME/var}"
+PORT="${TRIM_SERVICE_PORT:-8622}"
+
+BIN="$APPDEST/bin/fnlogs"
+case "$(uname -m)" in
+  aarch64|arm64) BIN="$APPDEST/bin/fnlogs-arm64" ;;
+esac
+
+PIDFILE="$VAR/app.pid"
+LOG="$VAR/app.log"
+SOCK="$APPDEST/app.sock"
+ERRLOG="${TRIM_TEMP_LOGFILE:-/dev/null}"
+
+is_running() {
+  [ -f "$PIDFILE" ] || return 1
+  local pid
+  pid="$(cat "$PIDFILE" 2>/dev/null)"
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null
+}
+
+start() {
+  if is_running; then
+    exit 0
+  fi
+  if [ ! -x "$BIN" ]; then
+    echo "找不到可执行文件：$BIN" > "$ERRLOG"
+    exit 1
+  fi
+  mkdir -p "$VAR" "$ETC"
+  # 只保留最近一次运行的日志，避免无限增长
+  : > "$LOG"
+  rm -f "$SOCK" 2>/dev/null
+  cd "$APPDEST" || exit 1
+  nohup "$BIN" --port "$PORT" --socket "$SOCK" --log "$LOG" >> "$LOG" 2>&1 &
+  echo $! > "$PIDFILE"
+  for _ in $(seq 1 30); do
+    sleep 0.5
+    if ! is_running; then
+      break
+    fi
+    if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
+      exec 3>&- 2>/dev/null
+      exit 0
+    fi
+  done
+  if is_running; then
+    exit 0
+  fi
+  echo "日志中心启动失败，请查看日志：$LOG" > "$ERRLOG"
+  tail -n 15 "$LOG" >> "$ERRLOG" 2>/dev/null
+  exit 1
+}
+
+stop() {
+  if is_running; then
+    local pid
+    pid="$(cat "$PIDFILE" 2>/dev/null)"
+    kill "$pid" 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8; do
+      sleep 0.5
+      kill -0 "$pid" 2>/dev/null || break
+    done
+    kill -9 "$pid" 2>/dev/null
+  fi
+  rm -f "$PIDFILE" "$SOCK" 2>/dev/null
+  exit 0
+}
+
+case "${1:-}" in
+  start) start ;;
+  stop) stop ;;
+  status)
+    if is_running; then exit 0; else exit 3; fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac

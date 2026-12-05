@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>日志中心 · fnlogs</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <rect x="1" y="1" width="38" height="38" rx="11" fill="url(#g)"/>
+        <path d="M11 14h18M11 20h12M11 26h15" stroke="#fff" stroke-width="2.6" stroke-linecap="round" opacity=".92"/>
+        <circle cx="28.5" cy="26" r="3.6" fill="#fff" opacity=".95"/>
+        <defs><linearGradient id="g" x1="0" y1="0" x2="40" y2="40">
+          <stop stop-color="#4f8dff"/><stop offset="1" stop-color="#22c3b4"/>
+        </linearGradient></defs>
+      </svg>
+      <div>
+        <b>日志中心</b>
+        <span>设备日志归档与检索</span>
+        <span class="byline">by Noyuha</span>
+      </div>
+    </div>
+
+    <nav id="nav">
+      <button data-view="overview" class="active">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 13h6V4H4v9Zm0 7h6v-4H4v4Zm10 0h6v-9h-6v9Zm0-16v4h6V4h-6Z" stroke-linejoin="round"/></svg>
+        <span>概览</span>
+      </button>
+      <button data-view="live">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l2.5-6 4 12L16 12h5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>实时日志</span>
+      </button>
+      <button data-view="search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5" stroke-linecap="round"/></svg>
+        <span>搜索</span>
+      </button>
+      <button data-view="devices">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4" stroke-linecap="round"/></svg>
+        <span>设备</span>
+      </button>
+      <button data-view="rules">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 8a6 6 0 1 0-12 0c0 6-2 7-2 7h16s-2-1-2-7Z" stroke-linejoin="round"/><path d="M10.5 20a2 2 0 0 0 3 0" stroke-linecap="round"/></svg>
+        <span>告警规则</span>
+      </button>
+      <button data-view="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.2M12 18.8V21M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M3 12h2.2M18.8 12H21M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" stroke-linecap="round"/></svg>
+        <span>设置</span>
+      </button>
+    </nav>
+
+    <div class="side-foot">
+      <div class="rate-card">
+        <div class="k">当前入库速率</div>
+        <div class="v"><span id="sideRate">0</span><small>条/秒</small></div>
+      </div>
+      <button class="icon-btn" id="themeBtn">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z" stroke-linejoin="round"/></svg>
+        <span id="themeLabel">深色</span>
+      </button>
+    </div>
+  </aside>
+
+  <main>
+    <header class="topbar">
+      <h1 id="pageTitle">概览</h1>
+      <span class="sub" id="pageSub"></span>
+      <div class="topbar-right">
+        <span class="pill" id="healthPill"><i class="dot"></i><span>运行中</span></span>
+        <button class="icon-btn" id="refreshBtn" title="刷新">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 11a8 8 0 1 0-2.3 5.7" stroke-linecap="round"/><path d="M20 5v6h-6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- 概览 -->
+    <section class="view active" id="view-overview">
+      <div class="grid stats">
+        <div class="stat"><div class="k">今日入库</div><div class="v" id="stToday">—</div><div class="t" id="stTodayTip">—</div></div>
+        <div class="stat"><div class="k">近 24 小时</div><div class="v" id="stLast24">—</div><div class="t" id="stRateTip">—</div></div>
+        <div class="stat"><div class="k">接入设备</div><div class="v" id="stHosts">—</div><div class="t">按主机名/IP 自动发现</div></div>
+        <div class="stat"><div class="k">存储占用</div><div class="v" id="stSize">—</div><div class="t" id="stRetention">—</div></div>
+      </div>
+
+      <div class="grid cols-2" style="margin-bottom:14px">
+        <div class="card">
+          <div class="card-h"><h3>24 小时日志量</h3><span class="hint" id="chartHint">按小时聚合</span></div>
+          <div class="chart" id="chart"></div>
+          <div class="chart-x" id="chartX"></div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h3>级别分布</h3><span class="hint">近 24 小时</span></div>
+          <div id="sevBars" class="list"></div>
+        </div>
+      </div>
+
+      <div class="grid cols-even">
+        <div class="card">
+          <div class="card-h"><h3>日志量最多的设备</h3><span class="hint">累计条数</span></div>
+          <div id="topHosts" class="list"></div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h3>最近异常</h3><span class="hint">warning 及以上</span></div>
+          <div id="recent" class="list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 实时 -->
+    <section class="view" id="view-live">
+      <div class="toolbar">
+        <select id="liveHost"><option value="">全部设备</option></select>
+        <select id="liveSev">
+          <option value="">全部级别</option>
+          <option value="3">错误及更严重</option>
+          <option value="4">警告及以上</option>
+          <option value="6">信息及以上</option>
+        </select>
+        <input type="text" id="liveQ" placeholder="关键词过滤，回车生效" style="min-width:220px">
+        <button class="btn sm" id="liveApply">应用</button>
+        <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
+          <label class="check"><input type="checkbox" id="followChk" checked>自动滚动</label>
+          <button class="btn ghost sm" id="livePause">暂停</button>
+          <button class="btn ghost sm" id="liveClear">清空</button>
+        </div>
+      </div>
+      <div class="logwrap"><div class="live-list" id="liveList"></div></div>
+    </section>
+
+    <!-- 搜索 -->
+    <section class="view" id="view-search">
+      <div class="toolbar">
+        <div class="seg" id="rangeSeg">
+          <button data-range="15m">15 分钟</button>
+          <button data-range="1h">1 小时</button>
+          <button data-range="6h">6 小时</button>
+          <button data-range="24h" class="on">24 小时</button>
+          <button data-range="7d">7 天</button>
+          <button data-range="30d">30 天</button>
+          <button data-range="all">全部</button>
+        </div>
+      </div>
+      <div class="toolbar">
+        <select id="sHost"><option value="">全部设备</option></select>
+        <select id="sSev">
+          <option value="">全部级别</option>
+          <option value="0,1,2,3">错误及更严重</option>
+          <option value="4">仅警告</option>
+          <option value="3">仅错误</option>
+          <option value="6">仅信息</option>
+          <option value="7">仅调试</option>
+        </select>
+        <input type="text" id="sQ" placeholder="关键词，多词用空格（≥3 字符走全文索引）" style="flex:1;min-width:220px">
+        <label class="check"><input type="checkbox" id="sRegex">正则</label>
+        <button class="btn" id="sGo">搜索</button>
+        <button class="btn ghost" id="sExport" title="可单个文件，也可按设备拆分打包">下载…</button>
+      </div>
+      <div class="logwrap">
+        <div class="loghead"><span>时间</span><span>设备</span><span>级别</span><span>内容</span></div>
+        <div id="searchList"></div>
+      </div>
+      <div style="text-align:center;margin-top:12px">
+        <button class="btn ghost" id="sMore" style="display:none">加载更多</button>
+      </div>
+    </section>
+
+    <!-- 设备 -->
+    <section class="view" id="view-devices">
+      <div class="toolbar">
+        <span class="hint-tip">设备由上报的日志自动发现。删除设备会同时删掉它的全部日志，之后若它继续上报会自动重新出现。</span>
+        <button class="btn ghost sm" id="devDownloadAll" style="margin-left:auto">下载全部日志</button>
+        <button class="btn danger sm" id="devClearAll">清空全部日志</button>
+      </div>
+      <div class="card">
+        <div class="card-h"><h3>已发现的设备</h3><span class="hint">点「别名」可改名，点「删除」可清掉测试数据</span></div>
+        <table class="tbl">
+          <thead><tr><th>设备</th><th>IP</th><th>累计条数</th><th>首次出现</th><th>最近上报</th><th style="width:220px">操作</th></tr></thead>
+          <tbody id="devBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 规则 -->
+    <section class="view" id="view-rules">
+      <div class="toolbar">
+        <button class="btn" id="ruleNew">新建规则</button>
+        <button class="btn ghost" id="alertsBtn">告警记录</button>
+        <span class="hint-tip" style="margin-left:auto">规则每 15 秒评估一次，冷却期内不重复通知</span>
+      </div>
+      <div id="ruleList" class="grid" style="grid-template-columns:repeat(auto-fill,minmax(340px,1fr))"></div>
+      <div class="card" id="alertCard" style="margin-top:14px;display:none">
+        <div class="card-h"><h3>告警记录</h3><button class="btn ghost sm" id="alertsClear" style="margin-left:auto">清空</button></div>
+        <div id="alertList" class="list"></div>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section class="view" id="view-settings">
+      <div class="settings-grid">
+        <div class="card">
+          <div class="card-h"><h3>采集通道</h3><span class="hint" id="ingStatus"></span></div>
+          <div class="form-rows">
+            <div class="row2">
+              <label class="fld"><span>Syslog 端口</span><input type="number" id="cfPort" min="1" max="65535"></label>
+              <label class="fld"><span>附加端口（逗号分隔）</span><input type="text" id="cfExtra" placeholder="5514,1514"></label>
+            </div>
+            <div style="display:flex;gap:18px;flex-wrap:wrap">
+              <label class="check"><input type="checkbox" id="cfUDP">接收 UDP syslog</label>
+              <label class="check"><input type="checkbox" id="cfTCP">接收 TCP syslog</label>
+              <label class="check"><input type="checkbox" id="cfHTTP">允许 HTTP 写入</label>
+              <label class="check"><input type="checkbox" id="cfAnon">允许匿名写入</label>
+            </div>
+            <label class="fld"><span>写入 Token（HTTP 通道校验）</span>
+              <div style="display:flex;gap:8px">
+                <input type="text" id="cfToken" style="flex:1;font-family:var(--mono)">
+                <button class="btn ghost sm" id="cfTokenCopy">复制</button>
+                <button class="btn ghost sm" id="cfTokenNew">重置</button>
+              </div>
+            </label>
+            <label class="fld"><span>日志文件监视路径（每行一个，支持通配符）</span>
+              <textarea id="cfTail" rows="3" placeholder="/vol1/1000/logs/*.log"></textarea>
+            </label>
+            <div style="display:flex;gap:18px;flex-wrap:wrap">
+              <label class="check"><input type="checkbox" id="cfTailFmt">文件内容按 syslog 格式解析</label>
+              <label class="check"><input type="checkbox" id="cfDNS">反查设备主机名（DNS）</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h"><h3>存储与保留</h3><span class="hint" id="stDbInfo"></span></div>
+          <div class="form-rows">
+            <div class="row2">
+              <label class="fld"><span>保留天数</span><input type="number" id="cfRet" min="1" max="3650"></label>
+              <label class="fld"><span>容量上限（MB）</span><input type="number" id="cfMax" min="64" max="1048576"></label>
+            </div>
+            <p class="hint-tip">两个上限同时生效：超过任一条件就先删最旧的日志。<br>SQLite 单文件 + FTS5 全文索引，删除后自动增量回收空间。</p>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn ghost sm" id="mntPrune">立即执行保留策略</button>
+              <button class="btn ghost sm" id="mntVacuum">压缩数据库</button>
+              <button class="btn danger sm" id="mntClear">清空全部日志</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h"><h3>访问与通知</h3></div>
+          <div class="form-rows">
+            <label class="fld"><span>直连访问密码（留空表示不需要）</span><input type="password" id="cfPass" placeholder="仅在直连端口时生效"></label>
+            <div class="row2">
+              <label class="fld"><span>SMTP 服务器</span><input type="text" id="cfSMTPHost" placeholder="smtp.example.com"></label>
+              <label class="fld"><span>端口</span><input type="number" id="cfSMTPPort" placeholder="465"></label>
+            </div>
+            <div class="row2">
+              <label class="fld"><span>SMTP 账号</span><input type="text" id="cfSMTPUser" autocomplete="off"></label>
+              <label class="fld"><span>SMTP 密码</span><input type="password" id="cfSMTPPass" autocomplete="off"></label>
+            </div>
+            <label class="fld"><span>发件人（留空用账号）</span><input type="text" id="cfSMTPFrom" placeholder="fnlogs@example.com"></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h"><h3>设备接入</h3><span class="hint">复制即用</span></div>
+          <div class="tabs" id="ingTabs">
+            <button data-tab="openwrt" class="on">OpenWrt</button>
+            <button data-tab="linux">Linux</button>
+            <button data-tab="curl">HTTP</button>
+            <button data-tab="docker">Docker</button>
+          </div>
+          <pre class="code" id="ingCode"></pre>
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
+        <button class="btn ghost" id="cfReload">重新读取</button>
+        <button class="btn" id="cfSave">保存设置</button>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="mask" id="mask">
+  <div class="modal" id="modal"></div>
+</div>
+<div id="toasts"></div>
+<script src="app.js"></script>
+</body>
+</html>

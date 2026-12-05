@@ -1,0 +1,9 @@
+#!/bin/bash
+# 升级后：重新校准执行位
+set -u
+APPNAME="${TRIM_APPNAME:-fnlogs}"
+APPDEST="${TRIM_APPDEST:-/var/apps/$APPNAME/target}"
+for b in "$APPDEST/bin/fnlogs" "$APPDEST/bin/fnlogs-arm64"; do
+  [ -f "$b" ] && chmod 755 "$b" 2>/dev/null
+done
+exit 0
