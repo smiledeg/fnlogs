@@ -17,6 +17,7 @@ var webFS embed.FS
 
 var assetETag = map[string]string{}
 
+// 前端资源保持明文（用户确认前端无需混淆/加密），构建产物只对 Go 二进制做混淆与去符号
 func init() {
 	entries, err := webFS.ReadDir("web")
 	if err == nil {

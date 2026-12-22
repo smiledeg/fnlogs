@@ -37,6 +37,15 @@ type Store struct {
 
 	muted atomic.Value // map[string]bool，设备静音表（30 秒刷新）
 	vacuuming atomic.Bool // 压缩进行中，防连点
+
+	// 老库结构/数据升级：重活放后台，启动时只做快操作，避免应用中心启动超时
+	pendingDBWork   bool
+	ftsNeedsRebuild bool
+	migrated        atomic.Bool
+	migratedCh      chan struct{}
+
+	rowsCache atomic.Int64 // 行数缓存（30 秒），归档/清空后失效
+	rowsAt    atomic.Int64
 }
 
 type aggKey struct {
@@ -70,7 +79,11 @@ func OpenStore(path string) (*Store, error) {
 		"&_pragma=mmap_size(268435456)" +
 		// WAL 默认不回收：VACUUM 把整库写进 WAL 后，文件会一直停在高水位（实测涨到 2.4GB）。
 		// journal_size_limit 让每次 checkpoint 之后把 WAL 截断到这个上限。
-		"&_pragma=journal_size_limit(67108864)"
+		"&_pragma=journal_size_limit(67108864)" +
+		// 新库用 16KB 页（行里有长文本，4KB 页 B 树偏深）+ 增量回收；
+		// 老库上这两项是 no-op，要 VACUUM 重建才生效。
+		"&_pragma=page_size(16384)" +
+		"&_pragma=auto_vacuum(2)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -81,14 +94,30 @@ func OpenStore(path string) (*Store, error) {
 	if err := db.Ping(); err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, ch: make(chan Entry, 65536)}
+	s := &Store{db: db, ch: make(chan Entry, 65536), migratedCh: make(chan struct{})}
 	if err := s.migrate(); err != nil {
 		return nil, err
 	}
 	s.muted.Store(map[string]bool{})
+	go s.migrateStorageData()
 	go s.writer()
 	go s.refreshMutedLoop()
 	return s, nil
+}
+
+// UsedMB 已用空间（扣除 freelist，删除后的空洞不算占用）
+func (s *Store) UsedMB() (float64, error) {
+	var pc, fl, ps int64
+	if err := s.db.QueryRow(`PRAGMA page_count`).Scan(&pc); err != nil {
+		return 0, err
+	}
+	if err := s.db.QueryRow(`PRAGMA freelist_count`).Scan(&fl); err != nil {
+		return 0, err
+	}
+	if err := s.db.QueryRow(`PRAGMA page_size`).Scan(&ps); err != nil {
+		return 0, err
+	}
+	return float64((pc-fl)*ps) / 1048576, nil
 }
 
 // refreshMutedLoop 定期刷新静音设备表，采集侧据此丢弃整机日志。
@@ -128,6 +157,115 @@ func (s *Store) IsMuted(host, ip string) bool {
 	return m[deviceKey(host, ip)]
 }
 
+// FTS 只索引正文：host/app 走设备筛选，把她们放进 trigram 索引会白白多占 3 倍空间。
+const (
+	ftsDDL = `CREATE VIRTUAL TABLE IF NOT EXISTS logs_fts USING fts5(
+		msg,
+		content='logs', content_rowid='id',
+		tokenize='trigram'
+	)`
+	ftsInsertDDL = `CREATE TRIGGER IF NOT EXISTS logs_ai AFTER INSERT ON logs BEGIN
+		INSERT INTO logs_fts(rowid, msg) VALUES (new.id, new.msg);
+	END`
+	ftsDeleteDDL = `CREATE TRIGGER IF NOT EXISTS logs_ad AFTER DELETE ON logs BEGIN
+		INSERT INTO logs_fts(logs_fts, rowid, msg) VALUES ('delete', old.id, old.msg);
+	END`
+)
+
+// migrateStructure 只做快的结构变更（幂等），启动时同步执行。
+// 删列/重建索引这类要扫全表的活，交给 migrateStorageData 在后台做。
+func (s *Store) migrateStructure() error {
+	if s.hasColumn("logs", "category") {
+		_, _ = s.db.Exec(`DROP INDEX IF EXISTS idx_logs_cat_ts`)
+		s.pendingDBWork = true
+	}
+	var ddl string
+	err := s.db.QueryRow(`SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='table' AND name='logs_fts'`).Scan(&ddl)
+	if err != nil {
+		return nil
+	}
+	if strings.Contains(ddl, "host") {
+		_, _ = s.db.Exec(`DROP TRIGGER IF EXISTS logs_ai`)
+		_, _ = s.db.Exec(`DROP TRIGGER IF EXISTS logs_ad`)
+		if _, err := s.db.Exec(`DROP TABLE IF EXISTS logs_fts`); err != nil {
+			return fmt.Errorf("重建 FTS 失败: %w", err)
+		}
+		if _, err := s.db.Exec(ftsDDL); err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(ftsInsertDDL); err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(ftsDeleteDDL); err != nil {
+			return err
+		}
+		s.pendingDBWork = true
+		s.ftsNeedsRebuild = true
+	}
+	return nil
+}
+
+// migrateStorageData 启动后在后台补做重活：
+//   - 删掉废弃的 category 列（SQLite 的 DROP COLUMN 会重写整表）
+//   - 重建只含 msg 的全文索引
+//   - 回填空转老数据里冗余的 raw（正常解析出来的 msg 就是 raw 的尾部）
+func (s *Store) migrateStorageData() {
+	if !s.pendingDBWork {
+		s.migrated.Store(true)
+		close(s.migratedCh)
+		return
+	}
+	if s.hasColumn("logs", "category") {
+		if _, err := s.db.Exec(`ALTER TABLE logs DROP COLUMN category`); err != nil {
+			log.Printf("删除 category 列失败（忽略）: %v", err)
+		}
+	}
+	if s.ftsNeedsRebuild {
+		if _, err := s.db.Exec(`INSERT INTO logs_fts(logs_fts) VALUES('rebuild')`); err != nil {
+			log.Printf("重建全文索引失败: %v", err)
+		} else {
+			_, _ = s.db.Exec(`INSERT INTO logs_fts(logs_fts) VALUES('optimize')`)
+		}
+	}
+	// 分批回填，避免一次 UPDATE 长时间占写锁
+	for {
+		res, err := s.db.Exec(`UPDATE logs SET raw='' WHERE id IN (
+			SELECT id FROM logs WHERE raw<>'' AND msg<>'' AND substr(raw, -length(msg))=msg LIMIT 20000)`)
+		if err != nil {
+			log.Printf("清理冗余 raw 失败（忽略）: %v", err)
+			break
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			break
+		}
+	}
+	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	_, _ = s.db.Exec(`INSERT OR REPLACE INTO meta(k,v) VALUES('need_vacuum','1')`)
+	s.migrated.Store(true)
+	close(s.migratedCh)
+	log.Printf("存储结构升级完成")
+}
+
+func (s *Store) hasColumn(table, column string) bool {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			return false
+		}
+		if strings.EqualFold(name, column) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) migrate() error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS logs (
@@ -146,19 +284,7 @@ func (s *Store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts)`,
 		`CREATE INDEX IF NOT EXISTS idx_logs_host_ts ON logs(host, ts)`,
 		`CREATE INDEX IF NOT EXISTS idx_logs_sev_ts ON logs(severity, ts)`,
-		// trigram：支持任意子串检索（含中文），代价是索引比正文大 2~4 倍
-		`CREATE VIRTUAL TABLE IF NOT EXISTS logs_fts USING fts5(
-			msg, host, app,
-			content='logs', content_rowid='id',
-			tokenize='trigram'
-		)`,
-		`CREATE TRIGGER IF NOT EXISTS logs_ai AFTER INSERT ON logs BEGIN
-			INSERT INTO logs_fts(rowid, msg, host, app) VALUES (new.id, new.msg, new.host, new.app);
-		END`,
-		`CREATE TRIGGER IF NOT EXISTS logs_ad AFTER DELETE ON logs BEGIN
-			INSERT INTO logs_fts(logs_fts, rowid, msg, host, app)
-			VALUES ('delete', old.id, old.msg, old.host, old.app);
-		END`,
+		ftsDDL, ftsInsertDDL, ftsDeleteDDL,
 		`CREATE TABLE IF NOT EXISTS hourly (
 			bucket   INTEGER NOT NULL,
 			host     TEXT NOT NULL DEFAULT '',
@@ -224,6 +350,38 @@ func (s *Store) migrate() error {
 			offset INTEGER NOT NULL DEFAULT 0
 		)`,
 		`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE IF NOT EXISTS ai_usage (
+			id               INTEGER PRIMARY KEY AUTOINCREMENT,
+			ts               INTEGER NOT NULL DEFAULT 0,
+			kind             TEXT NOT NULL DEFAULT '',
+			model            TEXT NOT NULL DEFAULT '',
+			prompt_tokens    INTEGER NOT NULL DEFAULT 0,
+			completion_tokens INTEGER NOT NULL DEFAULT 0,
+			cached_tokens    INTEGER NOT NULL DEFAULT 0,
+			priced           INTEGER NOT NULL DEFAULT 0,
+			cost             REAL NOT NULL DEFAULT 0,
+			ok               INTEGER NOT NULL DEFAULT 0,
+			err              TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE TABLE IF NOT EXISTS reports (
+			id           INTEGER PRIMARY KEY AUTOINCREMENT,
+			kind         TEXT NOT NULL DEFAULT 'daily',
+			title        TEXT NOT NULL DEFAULT '',
+			period_start INTEGER NOT NULL DEFAULT 0,
+			period_end   INTEGER NOT NULL DEFAULT 0,
+			content      TEXT NOT NULL DEFAULT '',
+			model        TEXT NOT NULL DEFAULT '',
+			ai_ok        INTEGER NOT NULL DEFAULT 0,
+			created      INTEGER NOT NULL DEFAULT 0
+		)`,
+		`CREATE TABLE IF NOT EXISTS archives (
+			name    TEXT PRIMARY KEY,
+			rows    INTEGER NOT NULL DEFAULT 0,
+			from_ts INTEGER NOT NULL DEFAULT 0,
+			to_ts   INTEGER NOT NULL DEFAULT 0,
+			format  TEXT NOT NULL DEFAULT '',
+			created INTEGER NOT NULL DEFAULT 0
+		)`,
 	}
 	for _, q := range stmts {
 		if _, err := s.db.Exec(q); err != nil {
@@ -234,6 +392,12 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.ensureColumn("devices", "mac", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("alerts", "advice", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.migrateStructure(); err != nil {
 		return err
 	}
 	return s.repairDevicesOnce()
@@ -416,6 +580,11 @@ func (s *Store) writer() {
 }
 
 func (s *Store) insertBatch(batch []Entry) error {
+	select {
+	case <-s.migratedCh:
+	default:
+		<-s.migratedCh // 结构升级期间先攒着，不写
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -461,8 +630,10 @@ func (s *Store) insertBatch(batch []Entry) error {
 		if c, ok := canon[host]; ok && c != "" {
 			host = c
 		}
+		// 正常解析出来的 msg 就是原始报文的尾部，再存一份 raw 纯属重复（实测占 17% 空间）。
+		// 只有解析失败/格式异常（msg 不是 raw 的结尾）才保留原文，便于排查。
 		raw := e.Raw
-		if raw == e.Msg {
+		if raw == "" || raw == e.Msg || (e.Msg != "" && strings.HasSuffix(raw, e.Msg)) {
 			raw = ""
 		}
 		if _, err := stmt.Exec(ts, nowMs, host, e.IP, e.App, e.Facility, e.Severity, e.Proto, e.Msg, raw); err != nil {
@@ -921,13 +1092,13 @@ func (s *Store) Overview() (*Overview, error) {
 
 	o := &Overview{Severity: map[int]int64{}, Retention: 30, MaxDBMB: 8192}
 
-	if err := s.db.QueryRow(`SELECT COALESCE(SUM(n),0) FROM hourly`).Scan(&o.Total); err != nil {
+	// 累计/今日/近 24 小时都按明细表算：hourly 是累加表，归档或清理后不会回退，
+	// 用它会让「累计条数」永远只增不减。
+	o.Total = s.RowCount()
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM logs WHERE ts>=?`, todayStart).Scan(&o.Today); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRow(`SELECT COALESCE(SUM(n),0) FROM hourly WHERE bucket>=?`, todayStart).Scan(&o.Today); err != nil {
-		return nil, err
-	}
-	if err := s.db.QueryRow(`SELECT COALESCE(SUM(n),0) FROM hourly WHERE bucket>=?`, dayAgo).Scan(&o.Last24); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM logs WHERE ts>=?`, dayAgo).Scan(&o.Last24); err != nil {
 		return nil, err
 	}
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM devices`).Scan(&o.Hosts); err != nil {
@@ -1121,14 +1292,47 @@ func (s *Store) DeviceLabel(host string) string {
 	return host
 }
 
-func (s *Store) UpdateDevice(host, ip, alias, note string, muted bool) error {
+// ResolveDeviceKey 按前端 key 定位 devices 表的 (host, ip)。
+// deviceKey 在 host==ip 或 host 为空时会退化成单个值（无法从 key 反解出 ip），
+// 直接按 parseDeviceKey 拆分去 UPDATE 会匹配 0 行且不报错（表现为别名保存不了），
+// 所以这里以表内实际行的 deviceKey(host, ip) 为准匹配。
+func (s *Store) ResolveDeviceKey(key string) (host, ip string, ok bool) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return "", "", false
+	}
+	rows, err := s.db.Query(`SELECT host, ip FROM devices`)
+	if err == nil {
+		for rows.Next() {
+			var h, i string
+			if rows.Scan(&h, &i) == nil && deviceKey(h, i) == key {
+				rows.Close()
+				return h, i, true
+			}
+		}
+		rows.Close()
+	}
+	// 兜底：按 host@ip 形式拆分（兼容 host 有、ip 无的常规情况）
+	h, i := parseDeviceKey(key)
+	var cnt int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM devices WHERE host=? AND ip=?`, h, i).Scan(&cnt); err == nil && cnt > 0 {
+		return h, i, true
+	}
+	return "", "", false
+}
+
+func (s *Store) UpdateDevice(host, ip, alias, note string, muted bool) (int64, error) {
 	m := 0
 	if muted {
 		m = 1
 	}
-	_, err := s.db.Exec(`UPDATE devices SET alias=?, note=?, muted=? WHERE host=? AND ip=?`, alias, note, m, host, ip)
+	res, err := s.db.Exec(`UPDATE devices SET alias=?, note=?, muted=? WHERE host=? AND ip=?`, alias, note, m, host, ip)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
 	s.RefreshMuted()
-	return err
+	return n, nil
 }
 
 func (s *Store) DeleteDevice(host, ip string) error {
@@ -1284,6 +1488,23 @@ func (s *Store) WALSizeMB() float64 {
 	return float64(fi.Size()) / (1024 * 1024)
 }
 
+// RowCount 真实日志条数（hourly 是累加表，删除/归档后不会回退，不能拿来当行数）
+func (s *Store) RowCount() int64 {
+	now := time.Now().Unix()
+	if now-s.rowsAt.Load() < 30 {
+		return s.rowsCache.Load()
+	}
+	var n int64
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM logs`).Scan(&n); err == nil {
+		s.rowsCache.Store(n)
+		s.rowsAt.Store(now)
+	}
+	return s.rowsCache.Load()
+}
+
+// InvalidateRows 删除/归档后让行数缓存立即失效
+func (s *Store) InvalidateRows() { s.rowsAt.Store(0) }
+
 func (s *Store) Stats() (map[string]any, error) {
 	out := map[string]any{
 		"db_size_mb": dbSizeMB(dbPath()),
@@ -1295,10 +1516,7 @@ func (s *Store) Stats() (map[string]any, error) {
 	if v := s.lastErr.Load(); v != nil {
 		out["last_error"] = v.(string)
 	}
-	var logs int64
-	if err := s.db.QueryRow(`SELECT COALESCE(SUM(n),0) FROM hourly`).Scan(&logs); err == nil {
-		out["rows"] = logs
-	}
+	out["rows"] = s.RowCount()
 	var alerts int64
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM alerts`).Scan(&alerts)
 	out["alerts"] = alerts

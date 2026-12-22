@@ -16,6 +16,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -59,13 +61,17 @@ func main() {
 
 	hub := NewHub()
 	ing := NewIngestor(store, hub)
-	app := &App{store: store, hub: hub, ing: ing}
+	fnSys := newFnSyslogSyncer(store)
+	app := &App{store: store, hub: hub, ing: ing, fnSys: fnSys, webV6: &webIPv6{port: *port}}
 	ing.Apply(getCfg())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	(&AlertEngine{store: store}).Start(ctx)
 	go retentionLoop(ctx, store)
+	go archiveLoop(ctx, store)
+	go reportLoop(ctx, store)
+	go fnSyslogLoop(ctx, fnSys)
 
 	// 设备身份维护：采 MAC、合并「换 IP 的同一台设备」
 	workerStop := make(chan struct{})
@@ -78,11 +84,16 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	// 端口直连：局域网设备可以直接打开，也可作为 HTTP 写入端点
+	// 端口直连：局域网设备可以直接打开，也可作为 HTTP 写入端点。
+	// 默认只用 tcp4 监听 0.0.0.0，避免 Go 在 Linux 上把 "0.0.0.0" 变成 [::] 双栈监听而暴露公网 IPv6。
 	tcpAddr := net.JoinHostPort(*bind, strconv.Itoa(*port))
-	tcpLn, err := net.Listen("tcp", tcpAddr)
+	webNet := "tcp4"
+	if strings.Contains(*bind, ":") {
+		webNet = "tcp6" // 显式指定 IPv6 字面量地址时才按 IPv6 监听
+	}
+	tcpLn, err := net.Listen(webNet, tcpAddr)
 	if err != nil {
-		log.Fatalf("监听 %s 失败: %v", tcpAddr, err)
+		log.Fatalf("监听 %s (%s) 失败: %v", tcpAddr, webNet, err)
 	}
 	log.Printf("Web 界面 http://%s", tcpAddr)
 	go func() {
@@ -90,6 +101,9 @@ func main() {
 			log.Printf("HTTP 服务退出: %v", err)
 		}
 	}()
+	// 可选的 IPv6 Web 监听：仅在用户主动开启 listen_ipv6 时额外监听 [::]:port（默认关闭）
+	app.webV6.srv = srv
+	app.webV6.Apply(getCfg().ListenIPv6)
 
 	// 统一网关：飞牛桌面是 HTTPS，iframe 直连 http 端口会被混合内容策略拦掉
 	if *socket != "" {
@@ -126,6 +140,69 @@ func main() {
 		log.Printf("关闭数据库: %v", err)
 	}
 	log.Printf("已退出")
+}
+
+// webIPv6 管理可选的 IPv6 Web 监听：默认不创建任何 IPv6 socket；
+// 用户开启 listen_ipv6 后额外监听 [::]:port（IPv6 only，IPv4 仍由原 tcp4 监听服务）。
+type webIPv6 struct {
+	mu   sync.Mutex
+	srv  *http.Server
+	port int
+	ln   net.Listener
+}
+
+// Apply 按开关启动或关闭 IPv6 Web 监听（可在设置保存后热切换）。
+func (w *webIPv6) Apply(on bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if on == (w.ln != nil) {
+		return
+	}
+	if !on {
+		_ = w.ln.Close()
+		w.ln = nil
+		log.Printf("IPv6 Web 监听已关闭")
+		return
+	}
+	addr := net.JoinHostPort("::", strconv.Itoa(w.port))
+	ln, err := net.Listen("tcp6", addr)
+	if err != nil {
+		log.Printf("IPv6 Web 监听 %s 失败: %v", addr, err)
+		return
+	}
+	w.ln = ln
+	log.Printf("IPv6 Web 监听 [%s]（已主动开启，注意防火墙限制来源）", addr)
+	go func(l net.Listener) {
+		if err := w.srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			log.Printf("IPv6 HTTP 服务退出: %v", err)
+		}
+	}(ln)
+}
+
+// archiveLoop 每 10 分钟检查一次归档条件（容量或时间任一满足就搬老日志）。
+func archiveLoop(ctx context.Context, s *Store) {
+	t := time.NewTicker(10 * time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			cfg := getCfg()
+			if !cfg.ArchiveEnable {
+				continue
+			}
+			if need, _ := s.ArchiveNeeded(cfg, time.Now()); !need {
+				continue
+			}
+			res, err := s.ArchiveRun(cfg, time.Now(), false)
+			if err != nil {
+				log.Printf("自动归档失败: %v", err)
+			} else if res.Ran {
+				log.Printf("自动归档 %d 条 → %s", res.Rows, res.File)
+			}
+		}
+	}
 }
 
 // retentionLoop 每 10 分钟按「保留天数 + 容量上限」裁剪一次。

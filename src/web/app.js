@@ -18,6 +18,7 @@ const state = {
   searchQS: '',
   overviewTimer: null,
   ingTab: 'openwrt',
+  clearAIKey: false,
 };
 
 const SEV = ['紧急', '警报', '严重', '错误', '警告', '通知', '信息', '调试'];
@@ -32,6 +33,7 @@ const TITLES = {
   search: ['搜索', '全文索引 + 结构化筛选'],
   devices: ['设备', '自动发现的上报来源'],
   rules: ['告警规则', '命中条件后推送到 IM 或邮件'],
+  reports: ['报告', 'AI 分析的日报 / 周报与告警解读'],
   settings: ['设置', '采集通道、保留策略与接入方式'],
 };
 
@@ -125,6 +127,7 @@ function showView(v) {
   if (v === 'search' && !$('#searchList').children.length) doSearch(true);
   if (v === 'devices') loadDevices();
   if (v === 'rules') loadRules();
+  if (v === 'reports') loadReports();
   if (v === 'settings') loadConfig();
   if (location.hash !== '#' + v) history.replaceState(null, '', '#' + v);
 }
@@ -192,6 +195,121 @@ async function loadOverview(first) {
   state.overviewTimer = setInterval(() => { if (state.view === 'overview') loadOverview(false); }, 15000);
 }
 
+/* ---------------- 单框下拉（显示 + 下拉合一，只能从已有项里选，可多选） ---------------- */
+
+const combos = {};
+
+function initCombo(id, onChange) {
+  const wrap = $('#' + id);
+  if (!wrap) return null;
+  const input = wrap.querySelector('.combo-input');
+  const list = wrap.querySelector('.combo-list');
+  const multi = wrap.dataset.multi === '1';
+  const c = {
+    items: [],
+    value: '',
+    sel: [],
+    multi,
+    placeholder: wrap.dataset.placeholder || '',
+    setItems(items, val) {
+      c.items = items || [];
+      if (multi) {
+        let arr = Array.isArray(val) ? val.slice() : (val ? [val] : []);
+        const hasEmpty = c.items.some(x => x.value === '');
+        arr = arr.filter(v => c.items.some(x => x.value === v));
+        // 空值项（全部/不限制）与其他项互斥
+        if (arr.includes('')) arr = [''];
+        if (!arr.length && hasEmpty) arr = [''];
+        c.sel = arr;
+        c.value = arr.length === 1 ? arr[0] : '';
+      } else {
+        if (val !== undefined) c.value = Array.isArray(val) ? (val[0] || '') : (val || '');
+        if (!c.items.some(x => x.value === c.value)) c.value = '';
+      }
+      c.render();
+    },
+    setValue(v, silent) {
+      if (multi) {
+        c.setItems(c.items, v);
+      } else {
+        v = v || '';
+        c.value = c.items.some(x => x.value === v) ? v : '';
+        c.render();
+      }
+      if (!silent && onChange) onChange(c.values());
+    },
+    values() { return multi ? c.sel.slice() : (c.value ? [c.value] : []); },
+    value() { return multi ? (c.sel.length ? c.sel[0] : '') : c.value; },
+    label() {
+      const vals = c.values();
+      return vals.map(v => (c.items.find(x => x.value === v) || {}).label).filter(Boolean).join('、');
+    },
+    render() {
+      const cur = multi ? null : c.items.find(x => x.value === c.value);
+      if (multi) {
+        const labels = c.sel.map(v => (c.items.find(x => x.value === v) || {}).label).filter(Boolean);
+        input.value = labels.join('、');
+        input.title = labels.length ? labels.join('、') : c.placeholder;
+        wrap.classList.toggle('has-value', labels.length > 0);
+      } else {
+        input.value = cur ? cur.label : '';
+        input.title = cur ? cur.label : c.placeholder;
+        wrap.classList.toggle('has-value', !!cur);
+      }
+      input.placeholder = c.placeholder;
+      const isOn = v => multi ? c.sel.includes(v) : v === c.value;
+      list.innerHTML = c.items.length ? c.items.map(x => multi
+        ? `<div class="combo-opt${isOn(x.value) ? ' on' : ''}${x.value === '' ? ' empty' : ''}" role="option" data-combo-val="${esc(x.value)}"><i class="combo-ck"></i><span>${esc(x.label)}</span></div>`
+        : `<div class="combo-opt${isOn(x.value) ? ' on' : ''}${x.value === '' ? ' empty' : ''}" role="option" data-combo-val="${esc(x.value)}">${esc(x.label)}</div>`).join('')
+        + (multi ? '<div class="combo-tip">可多选，点空白处收起</div>' : '')
+        : '<div class="combo-none">暂无可选设备</div>';
+    },
+    pick(v) {
+      if (!multi) {
+        c.setValue(v);
+        c.close();
+        return;
+      }
+      if (v === '') {
+        c.sel = [''];
+      } else {
+        c.sel = c.sel.filter(x => x !== '');
+        if (c.sel.includes(v)) c.sel = c.sel.filter(x => x !== v);
+        else c.sel.push(v);
+        if (!c.sel.length && c.items.some(x => x.value === '')) c.sel = [''];
+      }
+      c.value = c.sel.length === 1 ? c.sel[0] : '';
+      c.render();
+      if (onChange) onChange(c.values());
+    },
+    open() {
+      if (wrap.classList.contains('open')) return;
+      Object.values(combos).forEach(o => { if (o && o !== c) o.close(); });
+      wrap.classList.add('open');
+    },
+    close() { wrap.classList.remove('open'); },
+    toggle() { wrap.classList.contains('open') ? c.close() : c.open(); },
+  };
+  input.readOnly = true;
+  input.addEventListener('click', () => c.toggle());
+  input.addEventListener('keydown', ev => {
+    if (ev.key === 'ArrowDown' || ev.key === ' ' || ev.key === 'Enter') { ev.preventDefault(); c.toggle(); }
+    else if (ev.key === 'Escape') c.close();
+  });
+  wrap.querySelector('.combo-btn').addEventListener('click', ev => {
+    ev.preventDefault(); ev.stopPropagation(); c.toggle();
+  });
+  list.addEventListener('mousedown', ev => {
+    ev.preventDefault();
+    const it = ev.target.closest('[data-combo-val]');
+    if (!it) return;
+    c.pick(it.dataset.comboVal);
+  });
+  document.addEventListener('click', ev => { if (!wrap.contains(ev.target)) c.close(); });
+  combos[id] = c;
+  return c;
+}
+
 /* ---------------- 设备下拉 ---------------- */
 
 async function refreshDeviceOptions() {
@@ -203,16 +321,29 @@ async function refreshDeviceOptions() {
   const hostCount = {};
   state.devices.forEach(x => { hostCount[x.host] = (hostCount[x.host] || 0) + 1; });
   const label = x => {
-    const base = x.alias ? `${x.alias} (${x.host})` : x.host;
+    const base = x.alias ? `${x.alias} (${x.host || x.ip})` : (x.host || x.ip);
     if (hostCount[x.host] > 1 && x.ip) return `${base} · ${x.ip}`;
     return base;
   };
+  const all = state.devices.map(x => ({ value: x.key || x.host, label: label(x) }));
   const opts = ['<option value="">全部设备</option>'].concat(
-    state.devices.map(x => `<option value="${esc(x.key || x.host)}">${esc(label(x))}</option>`)
+    all.map(x => `<option value="${esc(x.value)}">${esc(x.label)}</option>`)
   ).join('');
   const s1 = $('#liveHost'), s2 = $('#sHost'), v1 = s1.value, v2 = s2.value;
   s1.innerHTML = opts; s2.innerHTML = opts;
   s1.value = v1; s2.value = v2;
+  // 报告页「设备 AI 报告」单框：只列设备，可多选，选中值保持
+  if (combos.repDevice) combos.repDevice.setItems(all, combos.repDevice.values());
+  // 设置页「仅分析哪些设备」单框：第一项为全部设备，可多选
+  if (combos.repScope) combos.repScope.setItems([{ value: '', label: '全部设备（不限制）' }].concat(all), combos.repScope.values());
+  updateRepDeviceBtn();
+}
+
+function updateRepDeviceBtn() {
+  const btn = $('#repDeviceBtn');
+  if (!btn) return;
+  const n = combos.repDevice ? combos.repDevice.values().length : 0;
+  btn.textContent = n > 1 ? `设备 AI 报告（${n} 台）` : '设备 AI 报告';
 }
 
 /* ---------------- 实时 ---------------- */
@@ -386,10 +517,10 @@ async function loadDevices() {
     body.innerHTML = state.devices.map(x => `
       <tr>
         <td><b>${esc(x.alias || x.host)}</b>${x.alias ? ` <span class="dim">${esc(x.host)}</span>` : ''}${x.muted ? ' <span class="dim">· 已静音</span>' : ''}</td>
-        <td class="mono">${esc(x.ip || '—')}</td>
-        <td class="mono">${fmtInt(x.n)}</td>
-        <td class="mono">${x.first_ts ? fmtTime(x.first_ts, true) : '—'}</td>
-        <td class="mono">${x.last_ts ? fmtRel(x.last_ts) : '—'}</td>
+        <td class="mono" data-label="IP">${esc(x.ip || '—')}</td>
+        <td class="mono" data-label="累计条数">${fmtInt(x.n)}</td>
+        <td class="mono" data-label="首次出现">${x.first_ts ? fmtTime(x.first_ts, true) : '—'}</td>
+        <td class="mono" data-label="最近上报">${x.last_ts ? fmtRel(x.last_ts) : '—'}</td>
         <td style="white-space:nowrap">
           <button class="btn ghost sm" data-act="alias" data-key="${esc(x.key || x.host)}">别名</button>
           <button class="btn ghost sm" data-act="logs" data-key="${esc(x.key || x.host)}">查看</button>
@@ -568,7 +699,9 @@ function openRuleModal(rule) {
   };
 }
 
-function closeModal() { $('#mask').classList.remove('show'); }
+function closeModal() { $('#mask').classList.remove('show'); $('#modal').classList.remove('wide'); }
+
+/* ---------------- 告警列表（含 AI 建议） ---------------- */
 
 async function loadAlerts() {
   const card = $('#alertCard');
@@ -577,12 +710,353 @@ async function loadAlerts() {
     const r = await api('alerts?limit=80');
     const list = r.alerts || [];
     $('#alertList').innerHTML = list.length ? list.map(a => `
-      <div class="row" style="grid-template-columns:132px 130px minmax(0,1fr)">
-        <div class="mono dim">${fmtTime(a.ts, true)}</div>
-        <div class="trunc"><b>${esc(a.name)}</b></div>
-        <div class="trunc" title="${esc(a.message)}">${a.ok ? '' : '⚠️ '}${esc(a.message)}</div>
+      <div class="alert-row">
+        <div class="mono dim a-time">${fmtTime(a.ts, true)}</div>
+        <div class="trunc a-name"><b>${esc(a.name)}</b></div>
+        <div class="trunc a-msg" title="${esc(a.message)}">${a.ok ? '' : '⚠ '}${esc(a.message)}</div>
+        <div class="alert-acts"><button class="btn ghost sm" data-alert-ai="${a.id}">${a.advice ? '查看建议' : 'AI 分析'}</button></div>
+        ${a.advice ? `<div class="advice md" style="display:none">${mdToHtml(a.advice)}</div>` : ''}
       </div>`).join('') : `<div class="empty">还没有触发过告警</div>`;
   } catch (e) { toast('加载告警失败：' + e.message, true); }
+}
+
+async function analyzeAlert(btn) {
+  if ($('#cfAIEnable') && !$('#cfAIEnable').checked) { toast('AI 总开关已关闭，请到设置里开启', true); return; }
+  const row = btn.closest('.alert-row');
+  const box = row.querySelector('.advice');
+  if (box) {
+    const show = box.style.display === 'none';
+    box.style.display = show ? '' : 'none';
+    btn.textContent = show ? '收起建议' : '查看建议';
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '分析中…';
+  try {
+    const r = await api('ai/analyze', { alert_id: Number(btn.dataset.alertAi) });
+    const d = document.createElement('div');
+    d.className = 'advice md';
+    d.innerHTML = mdToHtml(r.advice || '');
+    row.appendChild(d);
+    btn.disabled = false;
+    btn.textContent = '收起建议';
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = 'AI 分析';
+    toast('分析失败：' + e.message, true);
+  }
+}
+
+async function analyzeRecentAlerts() {
+  if ($('#cfAIEnable') && !$('#cfAIEnable').checked) { toast('AI 总开关已关闭，请到设置里开启', true); return; }
+  const btns = [$('#repAlerts'), $('#alertsAIAnalyze')].filter(Boolean);
+  btns.forEach(b => b.disabled = true);
+  toast('AI 正在分析最近告警，请稍候…');
+  try {
+    const r = await api('ai/analyze', { limit: 15 });
+    if (r.warning) toast('AI 调用失败：' + r.warning, true);
+    else toast('分析完成，已保存到报告');
+    if (state.view === 'reports') loadReports();
+    if (r.report && r.report.id) openReport(r.report.id);
+  } catch (e) { toast('分析失败：' + e.message, true); }
+  finally { btns.forEach(b => b.disabled = false); }
+}
+
+/* ---------------- 报告 ---------------- */
+
+const KIND_LABEL = { daily: '日报', weekly: '周报', alert: '告警分析', device: '设备报告', manual: '报告' };
+const repKind = kind => KIND_LABEL[kind] || kind || '报告';
+
+/* 极简 Markdown 渲染（标题/列表/表格/代码/粗体/行内代码），先转义再拼，避免注入 */
+function mdToHtml(src) {
+  const esc0 = x => String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const inline = x => x
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  const lines = esc0(src || '').split('\n');
+  let html = '', list = null, code = false, table = false;
+  const closeList = () => { if (list) { html += `</${list}>`; list = null; } };
+  const closeTable = () => { if (table) { html += '</tbody></table>'; table = false; } };
+  for (const line of lines) {
+    if (/^```/.test(line.trim())) {
+      if (!code) { closeList(); closeTable(); html += '<pre><code>'; code = true; }
+      else { html += '</code></pre>'; code = false; }
+      continue;
+    }
+    if (code) { html += line + '\n'; continue; }
+    const h = line.match(/^(#{1,4})\s+(.*)$/);
+    if (h) {
+      closeList(); closeTable();
+      const lv = Math.min(h[1].length + 1, 5);
+      html += `<h${lv}>${inline(h[2])}</h${lv}>`;
+      continue;
+    }
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      if (/^[\s|:\-]+$/.test(line)) continue;
+      const cells = line.trim().replace(/^\||\|$/g, '').split('|').map(c => inline(c.trim()));
+      if (!table) {
+        closeList();
+        table = true;
+        html += '<table><thead><tr>' + cells.map(c => `<th>${c}</th>`).join('') + '</tr></thead><tbody>';
+      } else {
+        html += '<tr>' + cells.map(c => `<td>${c}</td>`).join('') + '</tr>';
+      }
+      continue;
+    }
+    closeTable();
+    const ul = line.match(/^\s*[-*]\s+(.*)$/);
+    const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    if (ul || ol) {
+      const kind = ul ? 'ul' : 'ol';
+      if (list !== kind) { closeList(); html += `<${kind}>`; list = kind; }
+      html += `<li>${inline((ul || ol)[1])}</li>`;
+      continue;
+    }
+    closeList();
+    if (/^\s*>\s?/.test(line)) { html += `<blockquote>${inline(line.replace(/^\s*>\s?/, ''))}</blockquote>`; continue; }
+    if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { html += '<hr>'; continue; }
+    if (!line.trim()) continue;
+    html += `<p>${inline(line)}</p>`;
+  }
+  closeList(); closeTable();
+  if (code) html += '</code></pre>';
+  return html;
+}
+
+async function loadAIUsage() {
+  try {
+    const r = await api('ai/usage');
+    const u = r.usage || {};
+    $('#auCalls').textContent = fmtInt(u.calls || 0);
+    $('#auCallsTip').textContent = `成功 ${fmtInt(u.ok_calls || 0)} · 失败 ${fmtInt(u.failed_calls || 0)}`;
+    $('#auIn').textContent = fmtInt(u.prompt_tokens || 0);
+    $('#auCache').textContent = '缓存命中 ' + fmtInt(u.cached_tokens || 0);
+    $('#auOut').textContent = fmtInt(u.completion_tokens || 0);
+    const cost = Number(u.cost_cny || 0);
+    $('#auCost').textContent = '¥' + (cost > 0 && cost < 0.01 ? cost.toFixed(4) : cost.toFixed(2));
+    $('#auCostTip').textContent = u.unpriced_calls
+      ? `${u.unpriced_calls} 次调用无内置价格（未计入）`
+      : '按调用时段的峰谷价估算';
+    $('#auHint').textContent = 'DeepSeek 官方峰谷计价 · 估算' + (u.unpriced_calls ? '（部分模型无价格）' : '');
+    const list = u.by_model || [];
+    $('#auModels').innerHTML = list.length ? list.map(m => `
+      <div class="row" style="grid-template-columns:minmax(0,1fr) auto auto;gap:8px">
+        <div class="mono trunc" title="${esc(m.model)}">${esc(m.model)}</div>
+        <div class="dim" style="font-size:11.5px">${fmtInt(m.calls)} 次 · 入 ${fmtInt(m.prompt_tokens)} / 出 ${fmtInt(m.completion_tokens)}</div>
+        <div class="mono" style="font-size:12px">¥${(Number(m.cost_cny || 0) < 0.01 && m.cost_cny > 0 ? Number(m.cost_cny).toFixed(4) : Number(m.cost_cny || 0).toFixed(2))}</div>
+      </div>`).join('') : '<div class="dim" style="font-size:11.5px;padding:6px 4px">还没有调用记录；点「测试连接」或生成一次报告后这里会有数据</div>';
+  } catch (e) { /* 用量区静默失败，不影响报告列表 */ }
+}
+
+async function loadReports() {
+  refreshDeviceOptions();
+  loadAIUsage();
+  const box = $('#repList');
+  try {
+    const r = await api('reports?limit=60');
+    const sched = r.schedule || {};
+    const aiTip = r.ai_ready
+      ? `AI 模型：${r.model || '已配置'}${sched.enable ? ` · 自动报告：每天 ${sched.hour}:00${sched.with_ai ? '（含 AI 分析）' : ''}` : ' · 自动报告已关闭'}`
+      : '未配置 AI 模型：报告只含本地统计；到「设置 → AI 分析」配置后才会附带建议';
+    $('#repHint').textContent = aiTip + (sched.device_name ? ` · 日报/周报仅分析：${sched.device_name}` : '');
+    const list = r.reports || [];
+    box.innerHTML = list.length ? list.map(x => `
+      <div class="rep-row">
+        <div class="rep-title"><span class="rep-kind ${esc(x.kind)}">${esc(repKind(x.kind))}</span><span>${esc(x.title)}</span>${x.ai_ok ? '<span class="rep-ai">AI</span>' : ''}</div>
+        <div class="rep-acts">
+          <button class="btn ghost sm" data-rep-view="${x.id}">查看</button>
+          <button class="btn danger sm" data-rep-del="${x.id}">删除</button>
+        </div>
+        <div class="rep-meta">${x.period_end > x.period_start ? `${fmtTime(x.period_start, true)} ~ ${fmtTime(x.period_end - 1, true)} · ` : ''}生成于 ${fmtTime(x.created, true)}${x.model ? ' · ' + esc(x.model) : ''}</div>
+      </div>`).join('') : '<div class="empty"><b>还没有报告</b>点上方「生成日报 / 生成周报」试试；开启自动报告后会定时生成</div>';
+  } catch (e) {
+    box.innerHTML = `<div class="empty">读取报告失败：${esc(e.message)}</div>`;
+  }
+}
+
+async function openReport(id) {
+  const box = $('#modal');
+  box.classList.add('wide');
+  box.innerHTML = '<div class="empty">加载中…</div>';
+  $('#mask').classList.add('show');
+  try {
+    const r = await api('reports?id=' + Number(id));
+    const rep = r.report;
+    box.innerHTML = `
+      <h3>${esc(rep.title)}</h3>
+      <div class="sub">${esc(repKind(rep.kind))} · 生成于 ${fmtTime(rep.created, true)}${rep.model ? ' · 模型 ' + esc(rep.model) : ' · 仅本地统计'}</div>
+      <div class="md report-md">${mdToHtml(rep.content || '')}</div>
+      ${rep.ai_ok && !(rep.content || '').includes('内容由AI审查') ? '<div class="dim" style="font-size:11.5px;margin-top:8px">内容由AI审查，仅供参考。</div>' : ''}
+      <div class="actions"><button class="btn ghost" id="repClose">关闭</button></div>`;
+    $('#repClose').onclick = closeModal;
+  } catch (e) {
+    box.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div><div class="actions"><button class="btn ghost" id="repClose">关闭</button></div>`;
+    $('#repClose').onclick = closeModal;
+  }
+}
+
+async function generateReport(kind) {
+  const btn = kind === 'weekly' ? $('#repWeekly') : $('#repDaily');
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '生成中…';
+  try {
+    const r = await api('reports', { action: 'generate', kind });
+    toast('已生成：' + r.report.title);
+    loadReports();
+    openReport(r.report.id);
+  } catch (e) { toast('生成失败：' + e.message, true); }
+  finally { btn.disabled = false; btn.textContent = old; }
+}
+
+async function fetchAIModels(silent) {
+  if ($('#cfAIEnable') && !$('#cfAIEnable').checked) {
+    if (!silent) toast('AI 总开关已关闭，请到设置里开启', true);
+    return;
+  }
+  const base = $('#cfAIBase').value.trim();
+  const sel = $('#cfAIModelPick');
+  const msg = $('#aiModelsMsg');
+  if (!base) {
+    if (!silent) toast('请先填写接口地址', true);
+    return;
+  }
+  const btn = $('#aiModelsBtn');
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '获取中…';
+  if (!silent) msg.textContent = '正在从接口获取模型列表…';
+  try {
+    const r = await api('ai/models', { base_url: base, api_key: $('#cfAIKey').value.trim() });
+    const list = r.models || [];
+    sel.innerHTML = list.length
+      ? `<option value="">— 选择模型（共 ${list.length} 个）—</option>` +
+        list.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('')
+      : '<option value="">接口没有返回模型</option>';
+    sel.disabled = !list.length;
+    const cur = $('#cfAIModel').value.trim();
+    if (cur && list.includes(cur)) {
+      sel.value = cur;
+    } else if (!cur && list.length) {
+      sel.value = list[0];
+      $('#cfAIModel').value = list[0];
+    }
+    msg.textContent = list.length
+      ? `已获取 ${list.length} 个模型（${r.endpoint}），从下拉框选择即可；不在列表里的可手填`
+      : '接口没有返回模型，请手动填写模型名';
+  } catch (e) {
+    if (!silent) {
+      msg.textContent = e.message;
+      toast(e.message, true);
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+async function aiTest() {
+  if ($('#cfAIEnable') && !$('#cfAIEnable').checked) { toast('AI 总开关已关闭，请到设置里开启', true); return; }
+  const msg = $('#aiTestMsg');
+  msg.textContent = '测试中…';
+  try {
+    const r = await api('ai/test', {
+      base_url: $('#cfAIBase').value.trim(),
+      model: $('#cfAIModel').value.trim(),
+      api_key: $('#cfAIKey').value.trim(),
+    });
+    msg.textContent = `连接成功（${r.ms} ms），模型回复：${r.reply}`;
+    toast('AI 模型连接成功');
+  } catch (e) {
+    msg.textContent = '连接失败：' + e.message;
+    toast('连接失败：' + e.message, true);
+  }
+}
+
+/* ---------------- AI 服务商预置（OpenAI 兼容接口地址） ---------------- */
+const AI_PROVIDERS = [
+  { group: '国内厂商', items: [
+    { id: 'deepseek', name: 'DeepSeek（深度求索）', base: 'https://api.deepseek.com', hint: 'deepseek-flash / deepseek-chat' },
+    { id: 'bailian', name: '阿里云百炼 / 通义千问（DashScope）', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', hint: 'qwen-plus / qwen3-max / qwen-turbo' },
+    { id: 'ark', name: '火山方舟（豆包）', base: 'https://ark.cn-beijing.volces.com/api/v3', hint: '接入点 ID 或模型名，如 doubao-seed-1-6' },
+    { id: 'zhipu', name: '智谱 GLM（BigModel）', base: 'https://open.bigmodel.cn/api/paas/v4', hint: 'glm-4-plus / glm-4-flash' },
+    { id: 'moonshot', name: '月之暗面 Kimi', base: 'https://api.moonshot.cn/v1', hint: 'moonshot-v1-8k / kimi-k2' },
+    { id: 'minimax', name: 'MiniMax', base: 'https://api.minimax.cn/v1', hint: 'MiniMax-M2 / abab6.5s-chat' },
+    { id: 'qianfan', name: '百度智能云千帆', base: 'https://qianfan.baidubce.com/v2', hint: 'ernie-4.0-turbo-8k / deepseek-v3' },
+    { id: 'tencent', name: '腾讯云 TokenHub', base: 'https://tokenhub.tencentmaas.com/v1', hint: 'hunyuan-turbos-latest' },
+    { id: 'siliconflow', name: '硅基流动 SiliconFlow', base: 'https://api.siliconflow.cn/v1', hint: 'Qwen/Qwen2.5-7B-Instruct' },
+    { id: 'stepfun', name: '阶跃星辰 StepFun', base: 'https://api.stepfun.com/v1', hint: 'step-2-16k / step-1-flash' },
+    { id: 'baichuan', name: '百川智能', base: 'https://api.baichuan-ai.com/v1', hint: 'Baichuan4' },
+    { id: 'spark', name: '讯飞星火', base: 'https://spark-api-open.xf-yun.com/v1', hint: 'generalv3.5 / 4.0Ultra' },
+    { id: 'mimo', name: '小米 MiMo', base: 'https://api.xiaomimimo.com/v1', hint: 'mimo-7b-rl' },
+  ]},
+  { group: '海外 / 聚合', items: [
+    { id: 'openai', name: 'OpenAI', base: 'https://api.openai.com/v1', hint: 'gpt-4o-mini / gpt-4.1-mini' },
+    { id: 'openrouter', name: 'OpenRouter（聚合）', base: 'https://openrouter.ai/api/v1', hint: '如 deepseek/deepseek-chat' },
+  ]},
+  { group: '本地 / 自建', items: [
+    { id: 'ollama', name: '本机 Ollama', base: 'http://127.0.0.1:11434', hint: 'qwen2.5:7b', local: true },
+    { id: 'lmstudio', name: 'LM Studio（本机）', base: 'http://127.0.0.1:1234/v1', hint: '模型名见 LM Studio', local: true },
+    { id: 'vllm', name: 'vLLM（本机）', base: 'http://127.0.0.1:8000/v1', hint: '启动服务时的模型名', local: true },
+  ]},
+  { group: '自定义', items: [
+    { id: 'custom', name: '自定义（在右侧填接口地址）', base: '', hint: '手动填写模型名' },
+  ]},
+];
+const aiProviderById = id => {
+  for (const g of AI_PROVIDERS) for (const it of g.items) if (it.id === id) return it;
+  return null;
+};
+function inferAIProvider(base) {
+  const b = String(base || '').trim().replace(/\/+$/, '').toLowerCase();
+  if (!b) return 'custom';
+  for (const g of AI_PROVIDERS) {
+    for (const it of g.items) {
+      if (!it.base) continue;
+      const pb = it.base.replace(/\/+$/, '').toLowerCase();
+      if (b === pb || b.startsWith(pb + '/')) return it.id;
+    }
+  }
+  return 'custom';
+}
+function initAIProviders() {
+  const sel = $('#cfAIProvider');
+  if (!sel || sel.options.length) return;
+  sel.innerHTML = AI_PROVIDERS.map(g =>
+    `<optgroup label="${esc(g.group)}">` +
+    g.items.map(it => `<option value="${esc(it.id)}">${esc(it.name)}</option>`).join('') + '</optgroup>').join('');
+}
+function applyAIProvider(id) {
+  const p = aiProviderById(id);
+  if (!p || !p.base) {
+    // 自定义：保留右侧地址不覆盖，在输入框内提示格式，聚焦方便直接改
+    if ($('#cfAIModel')) $('#cfAIModel').placeholder = '手动填写模型名';
+    const base = $('#cfAIBase');
+    if (base) {
+      base.value = ''; // 从预设切到自定义：清掉原预设地址，直接填自己的
+      base.readOnly = false;
+      base.placeholder = '例：https://api.example.com/v1 或 http://192.168.1.10:8000/v1';
+      base.focus();
+    }
+    if ($('#aiModelsMsg')) $('#aiModelsMsg').textContent = '自定义：在右侧输入框填接口地址（OpenAI 兼容，一般以 /v1 结尾），再点「获取模型」';
+    return;
+  }
+  $('#cfAIBase').placeholder = '如 https://api.deepseek.com 或 http://127.0.0.1:11434';
+  $('#cfAIBase').value = p.base;
+  $('#cfAIBase').readOnly = true; // 预设服务商地址固定，不可手改；要自定义请选「自定义」
+  $('#cfAIModel').placeholder = '如 ' + (p.hint || '模型名');
+  $('#cfAIKey').placeholder = p.local ? '本地模型一般不用填 Key' : 'sk-...';
+  const sel = $('#cfAIModelPick');
+  if (sel) {
+    sel.innerHTML = '<option value="">— 点「获取模型」读取可选模型 —</option>';
+    sel.disabled = true;
+  }
+  const now = $('#cfAIModel').value.trim();
+  if (now && !now.includes(':')) $('#cfAIModel').value = '';
+  if ($('#aiModelsMsg')) {
+    $('#aiModelsMsg').textContent = `已填入「${p.name}」的接口地址 ${p.base}` + (p.local ? '（本地服务不用 Key）' : '，填好 API Key 后点「获取模型」');
+  }
 }
 
 /* ---------------- 设置 ---------------- */
@@ -598,17 +1072,24 @@ async function loadConfig() {
     $('#cfTCP').checked = !!c.syslog_tcp;
     $('#cfHTTP').checked = !!c.http_ingest;
     $('#cfAnon').checked = !!c.anon_ingest;
-    $('#cfToken').value = c.ingest_token || '';
+    $('#cfIPv6').checked = !!c.listen_ipv6;
+    const sec = r.secrets || {};
+    $('#cfToken').value = sec.ingest_token_masked || '';
+    $('#cfToken').readOnly = true;
+    $('#cfToken').title = '出于安全考虑只显示掩码；需要新值请点「重置」';
     $('#cfTail').value = (c.tail_paths || []).join('\n');
     $('#cfTailFmt').checked = !!c.tail_syslog_format;
     $('#cfDNS').checked = !!c.reverse_dns;
     $('#cfRet').value = c.retention_days;
     $('#cfMax').value = c.max_db_mb;
-    $('#cfPass').value = c.web_password || '';
+    $('#cfPass').value = '';
+    $('#cfPass').placeholder = sec.web_password_set
+      ? '已设置：留空表示不修改' : '仅在直连端口时生效';
     $('#cfSMTPHost').value = c.smtp_host || '';
     $('#cfSMTPPort').value = c.smtp_port || '';
     $('#cfSMTPUser').value = c.smtp_user || '';
-    $('#cfSMTPPass').value = c.smtp_pass || '';
+    $('#cfSMTPPass').value = '';
+    $('#cfSMTPPass').placeholder = sec.smtp_pass_set ? '已设置：留空表示不修改' : '';
     $('#cfSMTPFrom').value = c.smtp_from || '';
 
     const st = r.status || {};
@@ -617,9 +1098,139 @@ async function loadConfig() {
     $('#ingStatus').innerHTML = bad.length
       ? `<span style="color:#ff8f9d">${bad.map(([k, v]) => esc(k + ' ' + v)).join('；')}</span>`
       : `运行中：${running.join('、') || '未监听'}`;
+    $('#cfAIEnable').checked = c.ai_enable !== false;
+    initAIProviders();
+    const savedBase = c.ai_base_url || '';
+    const provId = inferAIProvider(savedBase);
+    $('#cfAIProvider').value = provId;
+    const prov = aiProviderById(provId);
+    $('#cfAIBase').value = savedBase;
+    $('#cfAIBase').readOnly = !!(prov && prov.base);
+    $('#cfAIBase').placeholder = (prov && prov.base)
+      ? '如 https://api.deepseek.com 或 http://127.0.0.1:11434'
+      : '例：https://api.example.com/v1 或 http://192.168.1.10:8000/v1';
+    if (prov && prov.base) {
+      $('#cfAIModel').placeholder = '如 ' + (prov.hint || '模型名');
+    } else {
+      $('#cfAIModel').placeholder = '如 qwen2.5:7b / deepseek-chat / gpt-4o-mini';
+    }
+    $('#cfAIModel').value = c.ai_model || '';
+    $('#cfAIModelPick').innerHTML = '<option value="">— 填好接口地址后点「获取模型」—</option>';
+    $('#cfAIModelPick').disabled = true;
+    $('#aiModelsMsg').textContent = savedBase
+      ? '正在从接口获取模型列表…' : '先选择服务商（或在最下方填写自定义接口地址），再点「获取模型」';
+    if (savedBase) fetchAIModels(true);
+    $('#cfAIKey').value = '';
+    $('#cfAIKey').placeholder = sec.ai_api_key_set
+      ? `已设置（${sec.ai_api_key_masked || ''}）留空=不修改`
+      : ((prov && prov.local) ? '本地模型一般不用填 Key' : 'sk-...（本地模型通常不用填）');
+    $('#cfAITimeout').value = c.ai_timeout_sec || 90;
+    $('#cfAIAutoAlert').checked = !!c.ai_auto_alert;
+    $('#cfRepEnable').checked = !!c.report_enable;
+    $('#cfRepAI').checked = !!c.report_ai;
+    $('#cfRepHour').value = c.report_hour ?? 8;
+    await refreshDeviceOptions();
+    if (combos.repScope) combos.repScope.setValue(c.report_devices || [], true);
+    $('#aiStatusHint').textContent = c.ai_enable === false
+      ? '总开关已关闭'
+      : (c.ai_base_url && c.ai_model ? `模型：${c.ai_model}` : '未配置（不联网）');
+    $('#aiTestMsg').textContent = '';
+    state.clearAIKey = false;
+    $('#cfFnSys').checked = !!c.fn_syslog_sync;
+    $('#cfFnSysPath').value = c.fn_syslog_path || '';
+    loadFnSysStatus();
+    $('#cfArchEnable').checked = !!c.archive_enable;
+    $('#cfArchMB').value = c.archive_after_mb || '';
+    $('#cfArchDays').value = c.archive_after_days || '';
+    $('#cfArchDir').value = c.archive_dir || '';
+    loadArchive();
+
+    const roots = r.authorized_paths || [];
+    $('#cfAuthPaths').textContent = roots.length
+      ? '已授权目录：' + roots.join('、')
+      : '尚未授权任何目录。需要读取共享目录里的日志文件时，先到「应用设置 → 授权目录」里添加，否则路径会被跳过。';
     renderIngestCode();
     loadDbInfo();
   } catch (e) { toast('读取设置失败：' + e.message, true); }
+}
+
+async function loadFnSysStatus() {
+  try {
+    const r = await api('fnos-syslog');
+    const st = r.status || {};
+    const parts = [];
+    parts.push(st.enabled ? '自动同步已开启' : '自动同步已关闭');
+    parts.push(st.exists ? (st.readable ? '库文件可读' : '库文件不可读') : '未找到库文件');
+    if (st.imported) parts.push(`累计导入 ${fmtInt(st.imported)} 条`);
+    if (st.last_id) parts.push(`last_id=${st.last_id}`);
+    if (st.last_run) parts.push('上次同步 ' + fmtTime(st.last_run, true));
+    $('#fnSysHint').textContent = parts.join(' · ');
+    $('#fnSysStatus').innerHTML = (st.last_error ? `<span style="color:#ff8f9d">最近错误：${esc(st.last_error)}</span><br>` : '')
+      + `库路径：<code>${esc(st.path || '')}</code><br>同步系统事件（登录审计、应用启停/崩溃、UPS/温度告警、文件操作等），设备来源显示为 <code>fnOS</code>；含登录审计信息，默认关闭，仅在可信环境按需开启。`;
+  } catch (e) { $('#fnSysHint').textContent = '读取状态失败：' + e.message; }
+}
+
+async function loadArchive() {
+  try {
+    const r = await api('archive');
+    $('#archHint').textContent = `${r.dir} · 主库 ${fmtSize(r.used_mb)}`;
+    const box = $('#archList');
+    if (!r.files || !r.files.length) {
+      box.innerHTML = '<div class="empty" style="padding:14px 0"><b>还没有归档文件</b>满足条件后会自动生成，也可以点「立即归档」</div>';
+      return;
+    }
+    box.innerHTML = r.files.map(f => `
+      <div class="arch-row">
+        <div class="arch-name">${esc(f.name)}<span class="fmt">· ${esc(f.format || '')}</span></div>
+        <div class="arch-acts">
+          <button class="btn ghost sm" data-arch-open="${esc(f.name)}">查看</button>
+          <a class="btn ghost sm" href="api/archive/file?name=${encodeURIComponent(f.name)}" download>下载</a>
+          <button class="btn danger sm" data-arch-del="${esc(f.name)}">删除</button>
+        </div>
+        <div class="arch-meta">${fmtTime(f.from_ts, true)} → ${fmtTime(f.to_ts, true)} · ${fmtInt(f.rows)} 条 · ${fmtSize(f.size_mb)}</div>
+      </div>`).join('');
+  } catch (e) { $('#archHint').textContent = '读取归档失败：' + e.message; }
+}
+
+async function openArchive(name) {
+  const box = $('#modal');
+  box.innerHTML = `
+    <h3>归档内容</h3>
+    <div class="sub mono" style="font-size:11.5px">${esc(name)}</div>
+    <div style="display:flex;gap:8px;margin:10px 0 12px">
+      <input type="text" id="arQ" placeholder="在归档里搜关键词（留空看最近）" style="flex:1">
+      <button class="btn" id="arGo">查询</button>
+    </div>
+    <div id="arList" class="list" style="max-height:52vh;overflow:auto"></div>
+    <div class="actions"><button class="btn ghost" id="arClose">关闭</button></div>`;
+  $('#mask').classList.add('show');
+  $('#arClose').onclick = closeModal;
+
+  const run = async () => {
+    const list = $('#arList');
+    list.innerHTML = '<div class="empty" style="padding:18px 0">查询中…</div>';
+    try {
+      const r = await api('archive/search?name=' + encodeURIComponent(name) +
+        '&limit=100&q=' + encodeURIComponent($('#arQ').value.trim()));
+      if (!r.logs || !r.logs.length) {
+        list.innerHTML = '<div class="empty" style="padding:18px 0"><b>没有匹配的记录</b>换个关键词试试</div>';
+        return;
+      }
+      list.innerHTML = `<div class="dim" style="font-size:11.5px;padding:4px 6px">共 ${fmtInt(r.total)} 条，显示最近 ${r.logs.length} 条</div>` +
+        r.logs.map(e => `
+          <div class="logline" style="grid-template-columns:96px 110px 60px minmax(0,1fr);gap:8px">
+            <div class="time">${fmtTime(e.ts, true)}</div>
+            <div class="host">${esc(e.host || e.ip)}</div>
+            <div>${sevBadge(e.severity)}</div>
+            <div class="msg">${esc(e.msg)}</div>
+          </div>`).join('');
+    } catch (e) {
+      list.innerHTML = `<div class="empty" style="padding:18px 0">查询失败：${esc(e.message)}</div>`;
+    }
+  };
+  $('#arGo').onclick = run;
+  $('#arQ').addEventListener('keydown', ev => { if (ev.key === 'Enter') run(); });
+  run();
 }
 
 async function loadDbInfo() {
@@ -632,10 +1243,10 @@ async function loadDbInfo() {
 
 function renderIngestCode() {
   const c = state.cfg || {};
-  const host = location.hostname || '192.168.1.202';
-  const port = c.syslog_port || 514;
+  const host = location.hostname || '192.168.1.10';
+  const port = c.syslog_port || 5514;
   const webPort = location.port || 8622;
-  const token = $('#cfToken').value || c.ingest_token || '';
+  const token = $('#cfToken').readOnly ? '<Token>' : ($('#cfToken').value || '<Token>');
   const code = {
     openwrt: `# OpenWrt：把系统日志转发到 fnlogs
 uci set system.@system[0].log_ip='${host}'
@@ -692,22 +1303,46 @@ async function saveConfig() {
     syslog_tcp: $('#cfTCP').checked,
     http_ingest: $('#cfHTTP').checked,
     anon_ingest: $('#cfAnon').checked,
-    ingest_token: $('#cfToken').value.trim(),
+    listen_ipv6: $('#cfIPv6').checked,
+    // 掩码状态下不提交 Token（服务端收到空值 = 保持不变）
+    ingest_token: $('#cfToken').readOnly ? '' : $('#cfToken').value.trim(),
     tail_paths: $('#cfTail').value.split('\n').map(s => s.trim()).filter(Boolean),
     tail_syslog_format: $('#cfTailFmt').checked,
     reverse_dns: $('#cfDNS').checked,
     retention_days: Number($('#cfRet').value) || 30,
     max_db_mb: Number($('#cfMax').value) || 8192,
     web_password: $('#cfPass').value,
+    clear_web_password: state.clearWebPass === true,
+    clear_smtp_pass: state.clearSMTPPass === true,
     smtp_host: $('#cfSMTPHost').value.trim(),
     smtp_port: Number($('#cfSMTPPort').value) || 0,
     smtp_user: $('#cfSMTPUser').value.trim(),
     smtp_pass: $('#cfSMTPPass').value,
     smtp_from: $('#cfSMTPFrom').value.trim(),
+    fn_syslog_sync: $('#cfFnSys').checked,
+    fn_syslog_path: $('#cfFnSysPath').value.trim(),
+    archive_enable: $('#cfArchEnable').checked,
+    archive_after_mb: Number($('#cfArchMB').value) || 0,
+    archive_after_days: Number($('#cfArchDays').value) || 0,
+    archive_dir: $('#cfArchDir').value.trim(),
+    ai_enable: $('#cfAIEnable').checked,
+    ai_base_url: $('#cfAIBase').value.trim(),
+    ai_model: $('#cfAIModel').value.trim(),
+    ai_api_key: $('#cfAIKey').value.trim(),
+    ai_timeout_sec: Number($('#cfAITimeout').value) || 90,
+    ai_auto_alert: $('#cfAIAutoAlert').checked,
+    report_enable: $('#cfRepEnable').checked,
+    report_ai: $('#cfRepAI').checked,
+    report_hour: Number($('#cfRepHour').value) || 0,
+    report_devices: combos.repScope ? combos.repScope.values().filter(Boolean) : [],
+    clear_ai_api_key: state.clearAIKey === true,
   });
   try {
     const r = await api('config', c);
     state.cfg = c;
+    state.clearWebPass = false;
+    state.clearSMTPPass = false;
+    state.clearAIKey = false;
     const bad = Object.entries(r.status || {}).filter(([, v]) => v !== '监听中');
     toast(bad.length ? '已保存，但部分通道未启动：' + bad.map(([k, v]) => k + ' ' + v).join('；') : '设置已保存并生效');
     loadConfig();
@@ -892,6 +1527,22 @@ function bindEvents() {
   };
   $('#liveClear').onclick = () => { $('#liveList').innerHTML = ''; state.liveCount = 0; };
 
+  // 小屏侧栏改抽屉：汉堡打开、点遮罩或切页收起
+  const sideEl = $('.side');
+  const maskEl = $('#sideMask');
+  function setDrawer(open) {
+    if (!sideEl) return;
+    sideEl.classList.toggle('open', open);
+    if (maskEl) maskEl.classList.toggle('show', open);
+  }
+  const navToggle = $('#navToggle');
+  if (navToggle) navToggle.onclick = () => setDrawer(!sideEl.classList.contains('open'));
+  if (maskEl) maskEl.onclick = () => setDrawer(false);
+  $$('#nav button').forEach(b => b.addEventListener('click', () => setDrawer(false)));
+  window.addEventListener('resize', () => {
+    if (window.innerWidth > 720) setDrawer(false);
+  });
+
   $('#devDownloadAll').onclick = () => openDownload({
     title: '下载全部日志',
     sub: '默认按设备拆分，打包成一个 ZIP；每台设备一个文件，文件名是「设备名_起_止」',
@@ -905,6 +1556,78 @@ function bindEvents() {
 
   $('#ruleNew').onclick = () => openRuleModal(null);
   $('#alertsBtn').onclick = loadAlerts;
+  $('#alertsAIAnalyze').onclick = () => analyzeRecentAlerts();
+  $('#alertList').addEventListener('click', ev => {
+    const b = ev.target.closest('[data-alert-ai]');
+    if (b) analyzeAlert(b);
+  });
+  $('#aiTestBtn').onclick = aiTest;
+  $('#aiModelsBtn').onclick = () => fetchAIModels(false);
+  $('#cfAIProvider').onchange = () => applyAIProvider($('#cfAIProvider').value);
+  $('#cfAIBase').addEventListener('input', () => { $('#cfAIProvider').value = inferAIProvider($('#cfAIBase').value); });
+  $('#cfAIModelPick').onchange = () => {
+    const v = $('#cfAIModelPick').value;
+    if (v) $('#cfAIModel').value = v;
+  };
+  $('#cfAIKeyClear').onclick = async () => {
+    if (!(await uiConfirm('清除已保存的 AI API Key？本地模型不需要 Key。', '清除'))) return;
+    state.clearAIKey = true;
+    saveConfig();
+  };
+  $('#auClear').onclick = async () => {
+    if (!(await uiConfirm('清空 AI 用量统计？只清统计，不删除日志和报告。', '清空'))) return;
+    try {
+      await api('ai/usage', { action: 'clear' });
+      toast('用量统计已清空');
+      loadAIUsage();
+    } catch (e) { toast('清空失败：' + e.message, true); }
+  };
+  const repCombo = initCombo('repDeviceCombo', updateRepDeviceBtn);
+  if (repCombo) combos.repDevice = repCombo;
+  const scopeCombo = initCombo('repScopeCombo');
+  if (scopeCombo) combos.repScope = scopeCombo;
+  $('#repDeviceBtn').onclick = async () => {
+    const devs = combos.repDevice ? combos.repDevice.values() : [];
+    if (!devs.length) { toast('请先从下拉框选择设备（可多选）', true); return; }
+    const btn = $('#repDeviceBtn');
+    btn.disabled = true;
+    let ok = 0, last = null, failMsg = '';
+    try {
+      for (let i = 0; i < devs.length; i++) {
+        btn.textContent = devs.length > 1 ? `生成中 ${i + 1}/${devs.length}…` : '生成中…';
+        try {
+          const r = await api('reports', { action: 'generate', kind: 'device', dev: devs[i] });
+          ok++;
+          last = r.report;
+        } catch (e) { failMsg = e.message; }
+      }
+      if (ok) {
+        toast(devs.length > 1 ? `已生成 ${ok}/${devs.length} 份设备报告` : '已生成：' + last.title, !!failMsg);
+        loadReports();
+        if (last && last.id) openReport(last.id);
+      } else {
+        toast('生成失败：' + (failMsg || '未知错误'), true);
+      }
+    } finally {
+      btn.disabled = false;
+      updateRepDeviceBtn();
+    }
+  };
+  $('#repDaily').onclick = () => generateReport('daily');
+  $('#repWeekly').onclick = () => generateReport('weekly');
+  $('#repAlerts').onclick = () => analyzeRecentAlerts();
+  $('#repList').addEventListener('click', async ev => {
+    const v = ev.target.closest('[data-rep-view]');
+    if (v) { openReport(Number(v.dataset.repView)); return; }
+    const d = ev.target.closest('[data-rep-del]');
+    if (!d) return;
+    if (!(await uiConfirm('删除这份报告？', '删除'))) return;
+    try {
+      await api('reports', { action: 'delete', id: Number(d.dataset.repDel) });
+      toast('已删除');
+      loadReports();
+    } catch (e) { toast('删除失败：' + e.message, true); }
+  });
   $('#alertsClear').onclick = async () => {
     await api('alerts', undefined, 'DELETE');
     loadAlerts();
@@ -912,14 +1635,28 @@ function bindEvents() {
 
   $('#cfSave').onclick = saveConfig;
   $('#cfReload').onclick = loadConfig;
-  $('#cfTokenCopy').onclick = () => navigator.clipboard.writeText($('#cfToken').value).then(() => toast('Token 已复制'));
-  $('#cfTokenNew').onclick = () => {
-    const arr = new Uint8Array(12);
-    crypto.getRandomValues(arr);
-    $('#cfToken').value = Array.from(arr).map(b => b.toString(16).padStart(2, '0')).join('');
-    renderIngestCode();
+  // 服务端重新生成 Token，明文只在这次响应里给一次
+  $('#cfTokenNew').onclick = async () => {
+    if (!(await uiConfirm('重置后旧 Token 立即失效，需要把新的填回各设备。继续？', '重置'))) return;
+    try {
+      const r = await api('config/token', {});
+      const inp = $('#cfToken');
+      inp.readOnly = false;
+      inp.value = r.token || '';
+      inp.focus();
+      inp.select();
+      state.cfg = Object.assign({}, state.cfg, { ingest_token: r.token });
+      renderIngestCode();
+      toast('已生成新 Token，请立即复制（离开页面后只显示掩码）');
+    } catch (e) { toast('重置失败：' + e.message, true); }
   };
   $('#cfToken').addEventListener('input', renderIngestCode);
+
+  $('#cfPassClear').onclick = async () => {
+    if (!(await uiConfirm('清除直连访问密码？之后直连端口将不再校验密码。', '清除'))) return;
+    state.clearWebPass = true;
+    saveConfig();
+  };
   $('#ingTabs').onclick = ev => {
     const b = ev.target.closest('button[data-tab]');
     if (!b) return;
@@ -927,6 +1664,47 @@ function bindEvents() {
     $$('#ingTabs button').forEach(x => x.classList.toggle('on', x === b));
     renderIngestCode();
   };
+
+  $('#fnSysSyncBtn').onclick = async () => {
+    const btn = $('#fnSysSyncBtn'), label = btn.textContent;
+    btn.disabled = true; btn.textContent = '同步中…';
+    try {
+      const r = await api('fnos-syslog', { action: 'sync' });
+      if (r.ok) {
+        toast(r.imported > 0 ? `已同步 ${fmtInt(r.imported)} 条系统日志` : '没有新的系统日志');
+        $('#fnSysMsg').textContent = r.imported > 0 ? `本次新增 ${fmtInt(r.imported)} 条` : '没有新记录';
+      } else {
+        toast('同步失败：' + (r.error || '未知错误'), true);
+        $('#fnSysMsg').textContent = '同步失败：' + (r.error || '');
+      }
+      loadFnSysStatus();
+    } catch (e) { toast('同步失败：' + e.message, true); $('#fnSysMsg').textContent = '同步失败：' + e.message; }
+    finally { btn.disabled = false; btn.textContent = label; }
+  };
+  $('#archReload').onclick = loadArchive;
+  $('#archRun').onclick = async () => {
+    try {
+      const r = await api('archive', { action: 'run' });
+      const res = r.result || {};
+      if (!res.ran) toast(res.reason || '没有满足条件的日志，未生成归档');
+      else toast(`已归档 ${fmtInt(res.rows)} 条（${res.file}，${fmtSize(res.freed_mb)}）`);
+      loadArchive();
+      loadDbInfo();
+    } catch (e) { toast('归档失败：' + e.message, true); }
+  };
+  $('#archList').addEventListener('click', async ev => {
+    const open = ev.target.closest('[data-arch-open]');
+    if (open) { openArchive(open.dataset.archOpen); return; }
+    const btn = ev.target.closest('[data-arch-del]');
+    if (!btn) return;
+    const name = btn.dataset.archDel;
+    if (!(await uiConfirm('删除归档文件 ' + name + '？删除后无法恢复。', '删除'))) return;
+    try {
+      await api('archive', { action: 'delete', name });
+      toast('已删除');
+      loadArchive();
+    } catch (e) { toast('删除失败：' + e.message, true); }
+  });
 
   $('#mntPrune').onclick = () => maintenance('prune');
   $('#mntVacuum').onclick = () => maintenance('vacuum');

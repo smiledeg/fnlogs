@@ -1,20 +1,20 @@
 appname=fnlogs
-version=1.1.5
+version=1.7.5
 display_name=日志中心
 desc=飞牛原生「设备日志中心」：把这台 NAS 变成局域网里的 syslog 服务器，集中接收路由器、交换机、AP、摄像头、Linux 主机等外部设备的日志，长期归档并按天/按容量自动清理。内置全文检索（含中文子串）、按设备与级别筛选、实时日志流、设备自动发现与别名、关键词告警（Webhook/企业微信/钉钉/飞书/邮件）与 CSV 导出。除标准 syslog（UDP/TCP，RFC 3164 与 RFC 5424）外，还支持 HTTP 写入与共享目录日志文件监视，不需要在设备上装 agent。
 source=thirdparty
 platform=all
 
 maintainer=Noyuha
-maintainer_url=https://club.fnnas.com/
+maintainer_url=https://github.com/smiledeg/fnlogs
 distributor=Noyuha
 
-os_min_version=1.0.2
+os_min_version=1.1.3100
 
 desktop_uidir=ui
 desktop_applaunchname=fnlogs.main
-service_port=8622
+checkport=false
 ctl_stop=true
-disable_authorization_path=true
+disable_authorization_path=false
 
-changelog=1.1.5：开发者与制作者信息改为 Noyuha（应用中心作者栏、侧栏署名同步更新），功能无变化。1.1.4：修复「压缩数据库后占用暴涨」（WAL 开启 journal_size_limit、压缩前后 checkpoint、防重入、后台自动截断）。1.1.3：静态资源带内容哈希，解决升级后界面不刷新。1.1.2：写入时改写主机名，消除同名重复设备。1.1.1：修复下载无响应与 iframe 下载被拦。1.1.0：解除导出上限、按设备拆 ZIP、设备按 MAC 归并。
+changelog=1.7.5更新： 1. 设置页「采集通道」新增「允许 IPv6 监听」开关（默认关闭），并提示公网暴露风险，保存即生效。 2. 修复设备别名/备注保存失败，未命中时返回明确错误；设备删除同样按 key 表内匹配。 3. 新增「设备 AI 报告」：报告页单框下拉选择已有设备，生成该设备近 7 天统计与 AI 分析。 4. 日报/周报改为按设备逐台分析，设置里可限定只分析所选设备（默认全部）。 5. 新增「飞牛系统日志」同步（默认关闭）：每 20 秒只读增量读取系统事件日志，来源设备 fnOS，支持自定义库路径与立即同步。

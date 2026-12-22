@@ -10,6 +10,8 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -20,6 +22,8 @@ type App struct {
 	store *Store
 	hub   *Hub
 	ing   *Ingestor
+	fnSys *FnSyslogSyncer
+	webV6 *webIPv6
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -59,8 +63,22 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/alerts", a.handleAlertsClear)
 	mux.HandleFunc("GET /api/config", a.handleConfigGet)
 	mux.HandleFunc("POST /api/config", a.handleConfigSave)
+	mux.HandleFunc("POST /api/config/token", a.handleTokenReset)
 	mux.HandleFunc("GET /api/status", a.handleStatus)
 	mux.HandleFunc("POST /api/maintenance", a.handleMaintenance)
+	mux.HandleFunc("GET /api/archive", a.handleArchiveList)
+	mux.HandleFunc("POST /api/archive", a.handleArchiveAction)
+	mux.HandleFunc("GET /api/archive/file", a.handleArchiveDownload)
+	mux.HandleFunc("GET /api/archive/search", a.handleArchiveSearch)
+	mux.HandleFunc("POST /api/ai/test", a.handleAITest)
+	mux.HandleFunc("POST /api/ai/models", a.handleAIModels)
+	mux.HandleFunc("GET /api/fnos-syslog", a.handleFnSyslogStatus)
+	mux.HandleFunc("POST /api/fnos-syslog", a.handleFnSyslogAction)
+	mux.HandleFunc("GET /api/ai/usage", a.handleAIUsage)
+	mux.HandleFunc("POST /api/ai/usage", a.handleAIUsageAction)
+	mux.HandleFunc("POST /api/ai/analyze", a.handleAIAnalyze)
+	mux.HandleFunc("GET /api/reports", a.handleReports)
+	mux.HandleFunc("POST /api/reports", a.handleReportAction)
 	mux.HandleFunc("GET /api/ingest", a.ing.HandleHTTPIngest)
 	mux.HandleFunc("POST /api/ingest", a.ing.HandleHTTPIngest)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -606,14 +624,24 @@ func (a *App) handleDeviceUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	host, ip := body.Host, body.IP
 	if body.Key != "" {
-		host, ip = parseDeviceKey(body.Key)
+		h, i, ok := a.store.ResolveDeviceKey(body.Key)
+		if !ok {
+			fail(w, 404, "设备不存在或已被删除，请刷新设备列表后重试")
+			return
+		}
+		host, ip = h, i
 	}
 	if host == "" {
 		fail(w, 400, "缺少设备标识")
 		return
 	}
-	if err := a.store.UpdateDevice(host, ip, body.Alias, body.Note, body.Muted); err != nil {
+	n, err := a.store.UpdateDevice(host, ip, body.Alias, body.Note, body.Muted)
+	if err != nil {
 		fail(w, 500, err.Error())
+		return
+	}
+	if n == 0 {
+		fail(w, 404, "设备记录未找到，别名未保存（请刷新设备列表后重试）")
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true})
@@ -623,7 +651,12 @@ func (a *App) handleDeviceDelete(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	host, ip := q.Get("host"), q.Get("ip")
 	if k := q.Get("key"); k != "" {
-		host, ip = parseDeviceKey(k)
+		h, i, ok := a.store.ResolveDeviceKey(k)
+		if !ok {
+			fail(w, 404, "设备不存在或已被删除")
+			return
+		}
+		host, ip = h, i
 	}
 	if host == "" {
 		fail(w, 400, "缺少设备标识")
@@ -720,26 +753,482 @@ func (a *App) handleAlertsClear(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true})
 }
 
-func (a *App) handleConfigGet(w http.ResponseWriter, r *http.Request) {
+
+// handleArchiveList 归档目录与文件列表
+func (a *App) handleArchiveList(w http.ResponseWriter, r *http.Request) {
 	cfg := getCfg()
+	files, err := ListArchives(cfg)
+	if err != nil {
+		fail(w, 500, "读取归档目录失败："+err.Error())
+		return
+	}
+	used, _ := a.store.UsedMB()
 	writeJSON(w, map[string]any{
-		"config":  cfg,
-		"status":  a.ing.Status(),
-		"version": appVersion,
+		"dir":        ArchiveDir(cfg),
+		"enabled":    cfg.ArchiveEnable,
+		"after_mb":   cfg.ArchiveAfterMB,
+		"after_days": cfg.ArchiveAfterDays,
+		"used_mb":    used,
+		"files":      files,
 	})
 }
 
-func (a *App) handleConfigSave(w http.ResponseWriter, r *http.Request) {
-	var cfg Config
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+// handleArchiveAction 立即归档 / 删除归档文件
+func (a *App) handleArchiveAction(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action string `json:"action"`
+		Name   string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		fail(w, 400, "参数错误："+err.Error())
 		return
+	}
+	cfg := getCfg()
+	switch body.Action {
+	case "run":
+		// 手动点「立即归档」时不做冷却限制
+		a.store.ClearArchiveCooldown()
+		res, err := a.store.ArchiveRun(cfg, time.Now(), true)
+		if err != nil {
+			fail(w, 500, "归档失败："+err.Error())
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "result": res})
+	case "delete":
+		name := filepath.Base(body.Name)
+		if !strings.HasSuffix(name, ".db") || name == "." || name == ".." {
+			fail(w, 400, "文件名不合法")
+			return
+		}
+		if err := os.Remove(filepath.Join(ArchiveDir(cfg), name)); err != nil {
+			fail(w, 500, "删除失败："+err.Error())
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	default:
+		fail(w, 400, "未知操作")
+	}
+}
+
+// handleArchiveSearch 在归档文件里检索
+func (a *App) handleArchiveSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	logs, total, err := SearchArchive(getCfg(), q.Get("name"), q.Get("q"), limit)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "total": total, "logs": logs})
+}
+
+// handleArchiveDownload 下载归档文件
+func (a *App) handleArchiveDownload(w http.ResponseWriter, r *http.Request) {
+	name := filepath.Base(r.URL.Query().Get("name"))
+	if !strings.HasSuffix(name, ".db") {
+		fail(w, 400, "文件名不合法")
+		return
+	}
+	full := filepath.Join(ArchiveDir(getCfg()), name)
+	if _, err := os.Stat(full); err != nil {
+		fail(w, 404, "文件不存在")
+		return
+	}
+	w.Header().Set("Content-Disposition", "attachment; filename="+name)
+	http.ServeFile(w, r, full)
+}
+
+
+// handleAITest 测试 AI 模型连通性：请求体里的 base_url / model / api_key 可覆盖已保存配置
+func (a *App) handleAITest(w http.ResponseWriter, r *http.Request) {
+	cfg := getCfg()
+	if !aiOn(cfg) {
+		fail(w, 400, "AI 分析总开关已关闭，请到「设置 → AI 分析」开启")
+		return
+	}
+	var body struct {
+		BaseURL string `json:"base_url"`
+		Model   string `json:"model"`
+		APIKey  string `json:"api_key"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if strings.TrimSpace(body.BaseURL) != "" {
+		cfg.AIBaseURL = strings.TrimSpace(body.BaseURL)
+	}
+	if strings.TrimSpace(body.Model) != "" {
+		cfg.AIModel = strings.TrimSpace(body.Model)
+	}
+	if strings.TrimSpace(body.APIKey) != "" {
+		cfg.AIAPIKey = strings.TrimSpace(body.APIKey)
+	}
+	if !aiConfigured(cfg) {
+		fail(w, 400, "请先填写接口地址与模型名")
+		return
+	}
+	start := time.Now()
+	reply, err := aiChat(a.store, cfg, "test", "你是一个连通性测试助手。", "请只回复两个字母：OK", 20*time.Second)
+	if err != nil {
+		fail(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok":       true,
+		"ms":       time.Since(start).Milliseconds(),
+		"endpoint": aiEndpoint(cfg.AIBaseURL),
+		"reply":    truncate(oneLine(reply), 80),
+	})
+}
+
+// handleFnSyslogStatus 飞牛系统日志同步状态
+func (a *App) handleFnSyslogStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, map[string]any{"ok": true, "status": a.fnSys.Status(getCfg())})
+}
+
+// handleFnSyslogAction 手动立即同步
+func (a *App) handleFnSyslogAction(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action string `json:"action"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if body.Action != "sync" {
+		fail(w, 400, "未知操作")
+		return
+	}
+	cfg := getCfg()
+	n, err := a.fnSys.SyncOnce(cfg)
+	st := a.fnSys.Status(cfg)
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": st})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "imported": n, "status": st})
+}
+
+// handleAIUsage 累计 AI 用量与估算费用（DeepSeek 按官方峰谷价）
+func (a *App) handleAIUsage(w http.ResponseWriter, r *http.Request) {
+	u, err := a.store.AIUsage()
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "usage": u})
+}
+
+// handleAIUsageAction 清空用量统计（只清统计，不动日志与报告）
+func (a *App) handleAIUsageAction(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action string `json:"action"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if body.Action == "clear" {
+		if err := a.store.clearAIUsage(); err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+		return
+	}
+	fail(w, 400, "未知操作")
+}
+
+// handleAIModels 从模型的 GET /models 拉可用模型列表（保存前也可用：base_url/api_key 传草稿值）
+func (a *App) handleAIModels(w http.ResponseWriter, r *http.Request) {
+	cfg := getCfg()
+	if !aiOn(cfg) {
+		fail(w, 400, "AI 分析总开关已关闭，请到「设置 → AI 分析」开启")
+		return
+	}
+	var body struct {
+		BaseURL string `json:"base_url"`
+		APIKey  string `json:"api_key"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if strings.TrimSpace(body.BaseURL) != "" {
+		cfg.AIBaseURL = strings.TrimSpace(body.BaseURL)
+	}
+	if strings.TrimSpace(body.APIKey) != "" {
+		cfg.AIAPIKey = strings.TrimSpace(body.APIKey)
+	}
+	list, endpoint, err := aiListModels(cfg)
+	if err != nil {
+		fail(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "models": list, "count": len(list), "endpoint": endpoint})
+}
+
+// handleAIAnalyze 分析单条告警（alert_id）或最近告警（不传 alert_id）
+func (a *App) handleAIAnalyze(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		AlertID int64 `json:"alert_id"`
+		Limit   int   `json:"limit"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	cfg := getCfg()
+	if !aiOn(cfg) {
+		fail(w, 400, "AI 分析总开关已关闭，请到「设置 → AI 分析」开启")
+		return
+	}
+	if !aiConfigured(cfg) {
+		fail(w, 400, "未配置 AI 模型：请到「设置 → AI 分析」填写接口地址与模型")
+		return
+	}
+	if body.AlertID > 0 {
+		al, err := a.store.Alerts(200)
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		var target *Alert
+		for i := range al {
+			if al[i].ID == body.AlertID {
+				target = &al[i]
+				break
+			}
+		}
+		if target == nil {
+			fail(w, 404, "告警记录不存在")
+			return
+		}
+		advice, err := AnalyzeAlert(a.store, *target)
+		if err != nil {
+			fail(w, 502, err.Error())
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "advice": advice})
+		return
+	}
+	rep, err := AnalyzeRecentAlerts(a.store, body.Limit)
+	if err != nil {
+		msg := err.Error()
+		if rep != nil {
+			// 已保存失败说明的报告
+			writeJSON(w, map[string]any{"ok": true, "report": rep, "warning": msg})
+			return
+		}
+		fail(w, 502, msg)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "report": rep})
+}
+
+// handleReports 列表（不带正文）
+func (a *App) handleReports(w http.ResponseWriter, r *http.Request) {
+	cfg := getCfg()
+	if id := r.URL.Query().Get("id"); id != "" {
+		rep, err := a.store.ReportByID(parseInt64(id))
+		if err != nil {
+			fail(w, 404, "报告不存在")
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "report": rep})
+		return
+	}
+	list, err := a.store.Reports(atoiDef(r.URL.Query().Get("limit"), 60))
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	devName := ""
+	if _, name := reportScope(a.store, cfg); name != "" {
+		devName = name
+	}
+	writeJSON(w, map[string]any{
+		"ok":       true,
+		"reports":  list,
+		"ai_ready": aiConfigured(cfg),
+		"schedule": map[string]any{"enable": cfg.ReportEnable, "hour": cfg.ReportHour, "with_ai": cfg.ReportAI,
+			"devices": cfg.ReportDevices, "device_name": devName},
+		"model": cfg.AIModel,
+	})
+}
+
+// handleReportAction 生成 / 删除报告
+func (a *App) handleReportAction(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action string `json:"action"`
+		Kind   string `json:"kind"`
+		Dev    string `json:"dev"`
+		ID     int64  `json:"id"`
+		Limit  int    `json:"limit"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		fail(w, 400, "参数错误："+err.Error())
+		return
+	}
+	switch body.Action {
+	case "generate":
+		if body.Kind == "device" {
+			dev := strings.TrimSpace(body.Dev)
+			if dev == "" {
+				fail(w, 400, "请先选择设备")
+				return
+			}
+			h, ip := parseDeviceKey(dev)
+			// 只接受已发现的设备，不允许任意手输的字符串
+			var cnt int
+			q := `SELECT COUNT(*) FROM devices WHERE host=?`
+			args := []any{h}
+			if ip != "" {
+				q += ` AND ip=?`
+				args = append(args, ip)
+			}
+			_ = a.store.db.QueryRow(q, args...).Scan(&cnt)
+			if cnt == 0 {
+				fail(w, 400, "设备不存在，请从下拉列表选择已有设备")
+				return
+			}
+			rep, err := GenerateDeviceReport(a.store, DevRef{Host: h, IP: ip}, 7)
+			if err != nil {
+				fail(w, 500, "生成失败："+err.Error())
+				return
+			}
+			writeJSON(w, map[string]any{"ok": true, "report": rep})
+			return
+		}
+		kind := body.Kind
+		if kind != "weekly" {
+			kind = "daily"
+		}
+		rep, err := GenerateReportNow(a.store, kind)
+		if err != nil {
+			fail(w, 500, "生成失败："+err.Error())
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "report": rep})
+	case "delete":
+		if err := a.store.DeleteReport(body.ID); err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	default:
+		fail(w, 400, "未知操作")
+	}
+}
+
+func (a *App) handleConfigGet(w http.ResponseWriter, r *http.Request) {
+	cfg := getCfg()
+	// 密钥一律不下发：网关会给所有登录用户带上身份头，明文密码/Token 能被普通用户直接读到。
+	// 前端只需要知道「有没有设置」以及掩码，明文仅在用户主动重置 Token 时返回一次。
+	safe := cfg
+	safe.WebPass = ""
+	safe.IngestToken = ""
+	safe.SMTPPass = ""
+	safe.AIAPIKey = ""
+	safe.AIEnable = boolPtr(aiOn(cfg))
+	writeJSON(w, map[string]any{
+		"config": safe,
+		"secrets": map[string]any{
+			"web_password_set":    cfg.WebPass != "",
+			"ingest_token_set":    cfg.IngestToken != "",
+			"ingest_token_masked": maskSecret(cfg.IngestToken),
+			"smtp_pass_set":       cfg.SMTPPass != "",
+			"ai_api_key_set":      cfg.AIAPIKey != "",
+			"ai_api_key_masked":   maskSecret(cfg.AIAPIKey),
+		},
+		"status":  a.ing.Status(),
+		"version": appVersion,
+		// 用户在「应用设置 → 授权目录」里给应用的目录，文件监视只能读这些范围
+		"authorized_paths": authorizedPaths(),
+	})
+}
+
+// maskSecret 只露出首尾各 3 位，中间打码；太短的整段打码
+func maskSecret(s string) string {
+	if s == "" {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= 8 {
+		return "••••••"
+	}
+	return string(r[:3]) + "••••••" + string(r[len(r)-3:])
+}
+
+// handleTokenReset 生成新的写入 Token，明文只在这次响应里返回一次
+func (a *App) handleTokenReset(w http.ResponseWriter, r *http.Request) {
+	cfg := getCfg()
+	cfg.IngestToken = newToken()
+	if err := setCfg(cfg); err != nil {
+		fail(w, 500, "保存配置失败："+err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "token": cfg.IngestToken})
+}
+
+func (a *App) handleConfigSave(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Config
+		ClearWebPass  bool `json:"clear_web_password"`
+		ClearSMTPPass bool `json:"clear_smtp_pass"`
+		ClearAIKey    bool `json:"clear_ai_api_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		fail(w, 400, "参数错误："+err.Error())
+		return
+	}
+	cfg := body.Config
+	old := getCfg()
+	// 空值表示「不修改」：前端拿不到明文，提交时这些字段本来就是空的
+	if cfg.WebPass == "" {
+		cfg.WebPass = old.WebPass
+	}
+	if cfg.IngestToken == "" {
+		cfg.IngestToken = old.IngestToken
+	}
+	if cfg.SMTPPass == "" {
+		cfg.SMTPPass = old.SMTPPass
+	}
+	if strings.TrimSpace(cfg.AIAPIKey) == "" {
+		cfg.AIAPIKey = old.AIAPIKey
+	}
+	if body.ClearAIKey {
+		cfg.AIAPIKey = ""
+	}
+	if body.ClearWebPass {
+		cfg.WebPass = ""
+	}
+	if body.ClearSMTPPass {
+		cfg.SMTPPass = ""
+	}
+	// 仅分析指定设备：每一项都必须是当前存在的设备，无效项丢弃；全部无效等同于「全部设备」
+	{
+		kept := make([]string, 0, len(cfg.ReportDevices))
+		seen := map[string]bool{}
+		for _, key := range cfg.ReportDevices {
+			key = strings.TrimSpace(key)
+			if key == "" {
+				continue
+			}
+			h, ip := parseDeviceKey(key)
+			q := `SELECT COUNT(*) FROM devices WHERE host=?`
+			args := []any{h}
+			if ip != "" {
+				q += ` AND ip=?`
+				args = append(args, ip)
+			}
+			var cnt int
+			_ = a.store.db.QueryRow(q, args...).Scan(&cnt)
+			if cnt == 0 {
+				continue
+			}
+			nk := deviceKey(h, ip)
+			if !seen[nk] {
+				seen[nk] = true
+				kept = append(kept, nk)
+			}
+		}
+		cfg.ReportDevices = kept
 	}
 	if err := setCfg(cfg); err != nil {
 		fail(w, 500, "保存配置失败："+err.Error())
 		return
 	}
 	a.ing.Apply(getCfg())
+	if a.webV6 != nil {
+		a.webV6.Apply(getCfg().ListenIPv6)
+	}
 	writeJSON(w, map[string]any{"ok": true, "status": a.ing.Status()})
 }
 

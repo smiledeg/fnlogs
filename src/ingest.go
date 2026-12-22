@@ -64,10 +64,10 @@ func (in *Ingestor) Apply(cfg Config) {
 
 	for _, port := range ports {
 		if cfg.SyslogUDP {
-			in.startUDP(port)
+			in.startUDP(port, cfg.ListenIPv6)
 		}
 		if cfg.SyslogTCP {
-			in.startTCP(port)
+			in.startTCP(port, cfg.ListenIPv6)
 		}
 	}
 
@@ -90,12 +90,24 @@ func (in *Ingestor) Status() map[string]string {
 	return out
 }
 
-func (in *Ingestor) startUDP(port int) {
-	addr := fmt.Sprintf("0.0.0.0:%d", port)
-	conn, err := net.ListenPacket("udp", addr)
+// listenTarget 返回监听网络与地址。
+// 默认（ipv6=false）强制用 tcp4/udp4 只监听 IPv4：Go 的 net.Listen("tcp", "0.0.0.0:port")
+// 在支持 IPv4-mapped 的 Linux 上会创建 AF_INET6 双栈 socket（实际监听 [::]），
+// 导致公网 IPv6 可直接访问；显式 "4" 后缀才能确保不绑定 IPv6。
+// ipv6=true 时用 tcp/udp 通配地址，同时接受 IPv4 与 IPv6。
+func listenTarget(base string, port int, ipv6 bool) (network, addr string) {
+	if ipv6 {
+		return base, fmt.Sprintf(":%d", port)
+	}
+	return base + "4", fmt.Sprintf("0.0.0.0:%d", port)
+}
+
+func (in *Ingestor) startUDP(port int, ipv6 bool) {
+	network, addr := listenTarget("udp", port, ipv6)
+	conn, err := net.ListenPacket(network, addr)
 	if err != nil {
 		in.status[fmt.Sprintf("udp/%d", port)] = "启动失败：" + err.Error()
-		log.Printf("UDP %s 监听失败: %v", addr, err)
+		log.Printf("UDP %s (%s) 监听失败: %v", addr, network, err)
 		return
 	}
 	in.closers = append(in.closers, conn)
@@ -113,12 +125,12 @@ func (in *Ingestor) startUDP(port int) {
 	}()
 }
 
-func (in *Ingestor) startTCP(port int) {
-	addr := fmt.Sprintf("0.0.0.0:%d", port)
-	ln, err := net.Listen("tcp", addr)
+func (in *Ingestor) startTCP(port int, ipv6 bool) {
+	network, addr := listenTarget("tcp", port, ipv6)
+	ln, err := net.Listen(network, addr)
 	if err != nil {
 		in.status[fmt.Sprintf("tcp/%d", port)] = "启动失败：" + err.Error()
-		log.Printf("TCP %s 监听失败: %v", addr, err)
+		log.Printf("TCP %s (%s) 监听失败: %v", addr, network, err)
 		return
 	}
 	in.closers = append(in.closers, ln)
@@ -424,7 +436,13 @@ func atoiDef(s string, def int) int {
 func (in *Ingestor) tailLoop(cfg Config, stop chan struct{}) {
 	defer in.tailWG.Done()
 	offsets := map[string]int64{}
+	warned := map[string]bool{}
 	for _, p := range cfg.TailPaths {
+		if !pathAllowed(staticPrefix(p)) {
+			log.Printf("文件监视：%s 不在授权目录内，已跳过（请在应用设置里授权目录）", p)
+			warned[p] = true
+			continue
+		}
 		if v, ok := in.loadOffset(p); ok {
 			offsets[p] = v
 		}
@@ -437,8 +455,14 @@ func (in *Ingestor) tailLoop(cfg Config, stop chan struct{}) {
 			return
 		case <-tick.C:
 			for _, pattern := range cfg.TailPaths {
+				if warned[pattern] || !pathAllowed(staticPrefix(pattern)) {
+					continue
+				}
 				files := expandGlob(pattern)
 				for _, f := range files {
+					if !pathAllowed(f) {
+						continue
+					}
 					in.tailFile(f, &offsets, cfg)
 				}
 			}

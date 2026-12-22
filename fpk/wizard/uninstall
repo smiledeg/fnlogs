@@ -1,0 +1,27 @@
+[
+  {
+    "stepTitle": "卸载选项",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "日志与数据库保存在应用数据目录中，可能是数百 MB 到数 GB。选择「保留」的话，重新安装后可继续使用原有日志；选择「删除」会清空全部日志与配置，且无法恢复。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_keep_data",
+        "label": "日志数据处理",
+        "initValue": "keep",
+        "options": [
+          {
+            "label": "保留日志（推荐）",
+            "value": "keep"
+          },
+          {
+            "label": "删除全部日志",
+            "value": "delete"
+          }
+        ]
+      }
+    ]
+  }
+]

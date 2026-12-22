@@ -2,7 +2,7 @@
 <html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>日志中心 · fnlogs</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -46,6 +46,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 8a6 6 0 1 0-12 0c0 6-2 7-2 7h16s-2-1-2-7Z" stroke-linejoin="round"/><path d="M10.5 20a2 2 0 0 0 3 0" stroke-linecap="round"/></svg>
         <span>告警规则</span>
       </button>
+      <button data-view="reports">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 3h7l4 4v14H7z" stroke-linejoin="round"/><path d="M14 3v4h4M10 12h6M10 16h6" stroke-linecap="round"/></svg>
+        <span>报告</span>
+      </button>
       <button data-view="settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.2M12 18.8V21M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M3 12h2.2M18.8 12H21M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" stroke-linecap="round"/></svg>
         <span>设置</span>
@@ -63,9 +67,13 @@
       </button>
     </div>
   </aside>
+  <div class="side-mask" id="sideMask"></div>
 
   <main>
     <header class="topbar">
+      <button class="nav-toggle" id="navToggle" aria-label="打开菜单">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h16" stroke-linecap="round"/></svg>
+      </button>
       <h1 id="pageTitle">概览</h1>
       <span class="sub" id="pageSub"></span>
       <div class="topbar-right">
@@ -192,8 +200,50 @@
       </div>
       <div id="ruleList" class="grid" style="grid-template-columns:repeat(auto-fill,minmax(340px,1fr))"></div>
       <div class="card" id="alertCard" style="margin-top:14px;display:none">
-        <div class="card-h"><h3>告警记录</h3><button class="btn ghost sm" id="alertsClear" style="margin-left:auto">清空</button></div>
+        <div class="card-h"><h3>告警记录</h3>
+          <span style="margin-left:auto;display:flex;gap:6px">
+            <button class="btn ghost sm" id="alertsAIAnalyze">AI 分析最近告警</button>
+            <button class="btn ghost sm" id="alertsClear">清空</button>
+          </span>
+        </div>
         <div id="alertList" class="list"></div>
+      </div>
+    </section>
+
+    <!-- 报告 -->
+    <section class="view" id="view-reports">
+      <div class="toolbar">
+        <button class="btn" id="repDaily">生成日报（昨天）</button>
+        <button class="btn ghost" id="repWeekly">生成周报（近 7 天）</button>
+        <button class="btn ghost" id="repAlerts">分析最近告警</button>
+        <span style="display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap">
+          <span class="combo" id="repDeviceCombo" data-placeholder="选择设备（可多选）" data-multi="1">
+            <input type="text" class="combo-input" id="repDevice" readonly autocomplete="off" placeholder="选择设备（可多选）" aria-haspopup="listbox" title="点击展开设备列表，可多选，只能选择已有设备">
+            <button type="button" class="combo-btn" aria-label="展开设备列表"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            <div class="combo-list" role="listbox"></div>
+          </span>
+          <button class="btn ghost" id="repDeviceBtn">设备 AI 报告</button>
+        </span>
+        <span class="hint-tip" id="repHint" style="margin-left:auto"></span>
+      </div>
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-h"><h3>AI 用量</h3>
+          <span style="margin-left:auto;display:flex;gap:6px;align-items:center">
+            <span class="hint" id="auHint">DeepSeek 官方峰谷计价 · 估算</span>
+            <button class="btn ghost sm" id="auClear" type="button">清空统计</button>
+          </span>
+        </div>
+        <div class="grid stats">
+          <div class="stat"><div class="k">调用次数</div><div class="v" id="auCalls">—</div><div class="t" id="auCallsTip">累计调用</div></div>
+          <div class="stat"><div class="k">输入 token</div><div class="v" id="auIn">—</div><div class="t" id="auCache">缓存命中 —</div></div>
+          <div class="stat"><div class="k">输出 token</div><div class="v" id="auOut">—</div><div class="t">含推理过程输出</div></div>
+          <div class="stat"><div class="k">预计花费</div><div class="v" id="auCost">—</div><div class="t" id="auCostTip">按调用时段的峰谷价估算</div></div>
+        </div>
+        <div id="auModels" class="list" style="margin-top:10px"></div>
+      </div>
+      <div class="card">
+        <div class="card-h"><h3>报告列表</h3><span class="hint" id="repSub">日报每天定时生成、周报每周一生成（可在设置里开启）</span></div>
+        <div id="repList" class="list"></div>
       </div>
     </section>
 
@@ -213,15 +263,19 @@
               <label class="check"><input type="checkbox" id="cfHTTP">允许 HTTP 写入</label>
               <label class="check"><input type="checkbox" id="cfAnon">允许匿名写入</label>
             </div>
-            <label class="fld"><span>写入 Token（HTTP 通道校验）</span>
+            <div class="risk-box">
+              <label class="check"><input type="checkbox" id="cfIPv6">允许 IPv6 监听（默认关闭；开启后 Web 8622/TCP 与 syslog TCP/UDP 会同时监听 IPv6）</label>
+              <p class="risk-tip"><b>安全风险</b>：开启后应用会在 IPv6 通配地址 [::] 上监听 8622/TCP（网页与接口）、5514/TCP 与 5514/UDP（以及你配置的附加 syslog 端口）。若这台 NAS 已获取公网 IPv6，这些端口会直接暴露到公网，可能被扫描、暴力尝试登录，或被伪造 syslog 日志写入。只有确实需要 IPv6 客户端访问/采集、并且已用防火墙限制来源时才开启；不需要请保持关闭（默认只监听 IPv4 0.0.0.0，IPv6 完全不监听）。</p>
+            </div>
+            <label class="fld"><span>写入 Token（HTTP 通道校验，只显示掩码）</span>
               <div style="display:flex;gap:8px">
                 <input type="text" id="cfToken" style="flex:1;font-family:var(--mono)">
-                <button class="btn ghost sm" id="cfTokenCopy">复制</button>
                 <button class="btn ghost sm" id="cfTokenNew">重置</button>
               </div>
             </label>
             <label class="fld"><span>日志文件监视路径（每行一个，支持通配符）</span>
               <textarea id="cfTail" rows="3" placeholder="/vol1/1000/logs/*.log"></textarea>
+              <span class="hint" id="cfAuthPaths" style="font-size:11.5px"></span>
             </label>
             <div style="display:flex;gap:18px;flex-wrap:wrap">
               <label class="check"><input type="checkbox" id="cfTailFmt">文件内容按 syslog 格式解析</label>
@@ -246,10 +300,112 @@
           </div>
         </div>
 
+        <div class="card card-wide">
+          <div class="card-h"><h3>飞牛系统日志</h3><span class="hint" id="fnSysHint">默认关闭 · 只读本机库</span></div>
+          <div class="form-rows">
+            <label class="check"><input type="checkbox" id="cfFnSys">启用系统日志同步（每 20 秒增量读取一次，只读不改系统文件）</label>
+            <div class="row2">
+              <label class="fld"><span>系统日志库路径（留空用默认）</span><input type="text" id="cfFnSysPath" placeholder="/usr/trim/var/eventlogger_service/logger_data.db3" autocomplete="off"></label>
+              <div class="fld"><span>&nbsp;</span>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <button class="btn ghost sm" id="fnSysSyncBtn" type="button">立即同步</button>
+                  <span class="hint-tip" id="fnSysMsg"></span>
+                </div>
+              </div>
+            </div>
+            <p class="hint-tip" id="fnSysStatus">同步系统事件（SSH/网关登录、应用安装启停崩溃、UPS/温度告警、文件操作等），设备来源显示为 <code>fnOS</code>；级别：信息/警告/错误。含登录审计信息，默认关闭，仅在可信环境按需开启。</p>
+          </div>
+        </div>
+
+        <div class="card card-wide">
+          <div class="card-h"><h3>归档</h3><span class="hint" id="archHint"></span></div>
+          <div class="form-rows">
+            <label class="check"><input type="checkbox" id="cfArchEnable">启用自动归档（两个条件任一满足即触发）</label>
+            <div class="row2">
+              <label class="fld"><span>条件一：主库大于（MB）</span><input type="number" id="cfArchMB" min="0" placeholder="0 表示不启用"></label>
+              <label class="fld"><span>条件二：日志早于（天）</span><input type="number" id="cfArchDays" min="0" placeholder="0 表示不启用"></label>
+            </div>
+            <label class="fld"><span>归档保存位置（留空用应用数据目录）</span><input type="text" id="cfArchDir" placeholder="/vol1/1000/logs-archive"></label>
+            <p class="hint-tip">归档把冷数据搬出主库：<b>按时间</b>触发生成 .log 文本（可直接 grep/导入），<b>按容量</b>触发打包成 .tar.gz 省空间。<br>「查看」可直接在归档里检索；归档完成后主库会自动压缩回收空间。<br>手动「立即归档」不看阈值：主库超过 100 MB 就打包成 .tar.gz 压到 90 MB 左右。放到共享目录需先在「应用设置 → 授权目录」授权。</p>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn ghost sm" id="archRun">立即归档</button>
+              <button class="btn ghost sm" id="archReload">刷新列表</button>
+            </div>
+            <div id="archList" class="list"></div>
+          </div>
+        </div>
+
+        <div class="card card-wide">
+          <div class="card-h"><h3>AI 分析 与 报告</h3>
+            <span style="margin-left:auto;display:flex;gap:12px;align-items:center">
+              <label class="check" style="white-space:nowrap"><input type="checkbox" id="cfAIEnable">启用 AI 分析（总开关）</label>
+              <span class="hint" id="aiStatusHint">未配置</span>
+            </span>
+          </div>
+          <div class="form-rows">
+            <div class="row2">
+              <label class="fld"><span>服务商（内置常见厂商，选中自动填右侧接口地址）</span>
+                <select id="cfAIProvider" autocomplete="off"></select>
+              </label>
+              <label class="fld"><span>模型接口地址（OpenAI 兼容；预设服务商自动填入且不可改，自定义可手填）</span>
+                <input type="text" id="cfAIBase" placeholder="如 https://api.deepseek.com 或 http://127.0.0.1:11434" autocomplete="off">
+              </label>
+            </div>
+            <div class="row2">
+              <label class="fld"><span>API Key（本地模型通常不用填；留空=不修改）</span>
+                <div style="display:flex;gap:8px">
+                  <input type="password" id="cfAIKey" style="flex:1" placeholder="sk-..." autocomplete="off">
+                  <button class="btn ghost sm" id="cfAIKeyClear" type="button">清除</button>
+                </div>
+              </label>
+              <label class="fld"><span>模型（从接口获取后选择）</span>
+                <div style="display:flex;gap:8px">
+                  <select id="cfAIModelPick" style="flex:1;min-width:0" disabled><option value="">— 填好接口地址后点「获取模型」—</option></select>
+                  <button class="btn ghost sm" id="aiModelsBtn" type="button">获取模型</button>
+                </div>
+              </label>
+            </div>
+            <div class="row2">
+              <label class="fld"><span>模型名（生效值；上面选中会自动填，也可手填）</span>
+                <input type="text" id="cfAIModel" placeholder="如 qwen2.5:7b / deepseek-chat / gpt-4o-mini" autocomplete="off">
+              </label>
+              <label class="fld"><span>单次分析超时（秒）</span><input type="number" id="cfAITimeout" min="10" max="600" placeholder="90"></label>
+            </div>
+            <span class="hint-tip" id="aiModelsMsg"></span>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+              <button class="btn ghost sm" id="aiTestBtn" type="button">测试连接</button>
+              <span class="hint-tip" id="aiTestMsg"></span>
+            </div>
+            <label class="check"><input type="checkbox" id="cfAIAutoAlert">新告警触发后自动让 AI 分析并给出建议（追加到告警记录）</label>
+            <p class="hint-tip">内置服务商：DeepSeek、阿里云百炼 / 通义千问、火山方舟（豆包）、智谱 GLM、月之暗面 Kimi、MiniMax、百度千帆、腾讯云 TokenHub、硅基流动、阶跃星辰、百川智能、讯飞星火、小米 MiMo、OpenRouter、OpenAI，以及本地 Ollama / LM Studio / vLLM；选「自定义（在右侧填接口地址）」时清空并可手填任意 OpenAI 兼容地址（如百炼用工作空间专属域名）。<br>填好凭证后点「获取模型」从接口 /models 拉列表选择，拉不到也可手填。<br>不填接口地址与模型就不会联网；使用云端模型时，日志摘要与样本会发送给该服务，敏感环境请用本地模型。费用估算仅对 DeepSeek 内置官方价格，其它厂商只统计用量。</p>
+            <hr style="border:0;border-top:1px solid var(--line-soft);margin:4px 0">
+            <div style="display:flex;gap:18px;flex-wrap:wrap">
+              <label class="check"><input type="checkbox" id="cfRepEnable">自动生成报告</label>
+              <label class="check"><input type="checkbox" id="cfRepAI">报告里附带 AI 分析</label>
+            </div>
+            <div class="row2">
+              <label class="fld"><span>每天生成时间（点，0-23；汇总前一天）</span><input type="number" id="cfRepHour" min="0" max="23" placeholder="8"></label>
+              <div class="fld"><span>仅分析哪些设备的日志（日报 / 周报生效，可多选）</span>
+                <span class="combo" id="repScopeCombo" data-placeholder="全部设备（不限制）" data-multi="1">
+                  <input type="text" class="combo-input" id="cfRepDevice" readonly autocomplete="off" placeholder="全部设备（不限制）" aria-haspopup="listbox" title="点击展开设备列表，可多选，只能选择已有设备">
+                  <button type="button" class="combo-btn" aria-label="展开设备列表"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+                  <div class="combo-list" role="listbox"></div>
+                </span>
+              </div>
+            </div>
+            <p class="hint-tip">周报每周一同一时间生成，汇总近 7 天；也可在「报告」页随时手动生成。选定设备后，日报 / 周报只统计并分析这些设备的日志（可多选；AI 仍按设备逐台分析）；选「全部设备」则分析所有设备。告警分析不受此限制。</p>
+          </div>
+        </div>
+
         <div class="card">
           <div class="card-h"><h3>访问与通知</h3></div>
           <div class="form-rows">
-            <label class="fld"><span>直连访问密码（留空表示不需要）</span><input type="password" id="cfPass" placeholder="仅在直连端口时生效"></label>
+            <label class="fld"><span>直连访问密码（留空表示不修改）</span>
+              <div style="display:flex;gap:8px">
+                <input type="password" id="cfPass" style="flex:1" placeholder="仅在直连端口时生效；已设置时留空=不改">
+                <button class="btn ghost sm" id="cfPassClear" type="button">清除</button>
+              </div>
+            </label>
             <div class="row2">
               <label class="fld"><span>SMTP 服务器</span><input type="text" id="cfSMTPHost" placeholder="smtp.example.com"></label>
               <label class="fld"><span>端口</span><input type="number" id="cfSMTPPort" placeholder="465"></label>

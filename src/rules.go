@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/smtp"
@@ -47,6 +48,7 @@ type Alert struct {
 	Count   int64  `json:"count"`
 	Message string `json:"message"`
 	OK      bool   `json:"ok"`
+	Advice  string `json:"advice,omitempty"` // AI 分析建议（缓存）
 }
 
 func (s *Store) Rules() ([]Rule, error) {
@@ -117,7 +119,7 @@ func (s *Store) Alerts(limit int) ([]Alert, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.Query(`SELECT id,rule_id,ts,name,count,message,ok FROM alerts ORDER BY id DESC LIMIT ?`, limit)
+	rows, err := s.db.Query(`SELECT id,rule_id,ts,name,count,message,ok,COALESCE(advice,'') FROM alerts ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +128,31 @@ func (s *Store) Alerts(limit int) ([]Alert, error) {
 	for rows.Next() {
 		var a Alert
 		var ok int
-		if err := rows.Scan(&a.ID, &a.RuleID, &a.TS, &a.Name, &a.Count, &a.Message, &ok); err != nil {
+		if err := rows.Scan(&a.ID, &a.RuleID, &a.TS, &a.Name, &a.Count, &a.Message, &ok, &a.Advice); err != nil {
+			return nil, err
+		}
+		a.OK = ok != 0
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// AlertsBetween 取某时间段内的告警（报告统计用）
+func (s *Store) AlertsBetween(from, to int64, limit int) ([]Alert, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 30
+	}
+	rows, err := s.db.Query(`SELECT id,rule_id,ts,name,count,message,ok,COALESCE(advice,'') FROM alerts
+		WHERE ts>=? AND ts<? ORDER BY ts DESC LIMIT ?`, from, to, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Alert{}
+	for rows.Next() {
+		var a Alert
+		var ok int
+		if err := rows.Scan(&a.ID, &a.RuleID, &a.TS, &a.Name, &a.Count, &a.Message, &ok, &a.Advice); err != nil {
 			return nil, err
 		}
 		a.OK = ok != 0
@@ -188,10 +214,21 @@ func (e *AlertEngine) tick() {
 			ok = false
 			msg += "\n通知失败：" + err.Error()
 		}
-		_, _ = e.store.db.Exec(`INSERT INTO alerts(rule_id,ts,name,count,message,ok) VALUES(?,?,?,?,?,?)`,
+		res, _ := e.store.db.Exec(`INSERT INTO alerts(rule_id,ts,name,count,message,ok) VALUES(?,?,?,?,?,?)`,
 			r.ID, now.UnixMilli(), r.Name, count, msg, boolInt(ok))
 		_, _ = e.store.db.Exec(`UPDATE rules SET last_fire=?, last_count=?, fired=fired+1 WHERE id=?`,
 			now.UnixMilli(), count, r.ID)
+		// 开了「新告警自动 AI 分析」就后台跑一次，不阻塞告警与通知
+		if cfg := getCfg(); cfg.AIAutoAlert && aiConfigured(cfg) && res != nil {
+			if aid, err := res.LastInsertId(); err == nil && aid > 0 {
+				a := Alert{ID: aid, RuleID: r.ID, TS: now.UnixMilli(), Name: r.Name, Count: count, Message: msg, OK: ok}
+				go func() {
+					if _, err := AnalyzeAlert(e.store, a); err != nil {
+						log.Printf("告警 AI 分析失败: %v", err)
+					}
+				}()
+			}
+		}
 	}
 }
 

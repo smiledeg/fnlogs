@@ -1,6 +1,30 @@
 #!/bin/bash
-# 卸载后：停止残留进程；日志数据保留在 @appdata 目录，便于重装后继续使用
+# 卸载后：按向导选择决定是否删除日志数据
+#   wizard_keep_data=keep（默认）  保留日志与配置，重装后继续用
+#   wizard_keep_data=delete        清空日志数据库与配置
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
+APPNAME="${TRIM_APPNAME:-fnlogs}"
+VAR="${TRIM_PKGVAR:-/var/apps/$APPNAME/var}"
+ETC="${TRIM_PKGETC:-/var/apps/$APPNAME/etc}"
+
+# 先停掉可能残留的进程，避免删库时被占用
 "$DIR/main" stop >/dev/null 2>&1
+
+KEEP="${wizard_keep_data:-keep}"
+case "$KEEP" in
+  delete|DELETE|Delete|0|false)
+    # 数据目录可能是软链（/var/apps/<app>/var -> /vol1/@appdata/<app>），
+    # 只清空目录内容、保留目录本身，避免破坏应用中心的目录结构
+    if [ -d "$VAR" ]; then
+      rm -rf "${VAR:?}"/* "${VAR:?}"/.[!.]* "${VAR:?}"/..?* 2>/dev/null
+    fi
+    if [ -d "$ETC" ]; then
+      rm -rf "${ETC:?}"/* "${ETC:?}"/.[!.]* "${ETC:?}"/..?* 2>/dev/null
+    fi
+    ;;
+  *)
+    : # 保留日志：什么都不做
+    ;;
+esac
 exit 0

@@ -9,9 +9,17 @@ tools/_*.py
 tools/_*.js
 .devtest/
 
+# 许可证文件不进仓库（按作者要求只放源码）
+LICENSE
+
 # 编辑器 / 系统
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
 *.log
+
+# 私有资料与临时内容（不入库）
+post/
+_docs/
+审核说明.txt

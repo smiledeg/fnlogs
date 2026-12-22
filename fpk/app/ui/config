@@ -7,7 +7,7 @@
       "protocol": "",
       "gatewayPrefix": "/app/fnlogs",
       "gatewaySocket": "app.sock",
-      "url": "/app/fnlogs/",
+      "url": "/app/fnlogs",
       "allUsers": true
     }
   }
