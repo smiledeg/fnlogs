@@ -1753,6 +1753,14 @@ function bindEvents() {
 
   $('#mask').addEventListener('click', e => { if (e.target.id === 'mask') closeModal(); });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
+  // 外部链接：飞牛桌面 iframe 里 target=_blank 可能被沙箱拦截，统一用 window.open，失败再退回当前窗口
+  document.addEventListener('click', e => {
+    const a = e.target.closest('a[data-ext]');
+    if (!a) return;
+    e.preventDefault();
+    const w = window.open(a.href, '_blank');
+    if (!w) window.location.href = a.href;
+  });
 }
 
 async function maintenance(action) {
