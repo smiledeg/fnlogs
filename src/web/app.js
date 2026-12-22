@@ -602,8 +602,9 @@ async function loadRules() {
           </div>
           <div class="hint-tip" style="margin-bottom:10px">
             设备 <code>${esc(x.host || '全部')}</code> · 级别 ≤ <code>${SEV[x.sev_max] || x.sev_max}</code>
-            ${x.keyword ? ` · 关键词 <code>${esc(x.keyword)}</code>` : ''}<br>
-            ${x.window_sec} 秒内 ≥ ${x.threshold} 条触发 · 冷却 ${Math.round(x.cooldown / 60)} 分钟 · 通道 ${esc(x.channel)}
+            ${x.keyword ? ` · 关键词 <code>${esc(x.keyword)}</code>` : ' · 关键词留空（全部推送）'}
+            ${x.exclude ? ` · 排除 <code>${esc(x.exclude)}</code>` : ''}<br>
+            命中关键词即推送 · 合并 ${x.merge_sec || 60} 秒 · 冷却 ${Math.round((x.cooldown || 300) / 60)} 分钟 · 通道 ${esc(RULE_CH_LABEL[x.channel] || x.channel)}
             ${x.last_fire ? `<br>上次触发 ${fmtRel(x.last_fire)}（命中 ${x.last_count} 条）` : ''}
           </div>
           <div style="display:flex;gap:8px">
@@ -635,8 +636,35 @@ async function loadRules() {
   } catch (e) { toast('加载规则失败：' + e.message, true); }
 }
 
+const RULE_CHANNELS = [
+  ['webhook', '通用 Webhook'],
+  ['wecom', '企业微信机器人'],
+  ['dingtalk', '钉钉机器人'],
+  ['feishu', '飞书机器人'],
+  ['pushplus', 'PushPlus'],
+  ['bark', 'Bark'],
+  ['email', '邮件（SMTP）'],
+];
+const RULE_CH_LABEL = Object.fromEntries(RULE_CHANNELS);
+const RULE_TARGET_HINTS = {
+  webhook: { ph: 'https://example.com/hook', tip: '向该地址 POST JSON：含 title / text / fields（结构化字段）。' },
+  wecom: { ph: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...', tip: '企业微信群机器人 Webhook 地址。' },
+  dingtalk: { ph: 'https://oapi.dingtalk.com/robot/send?access_token=...', tip: '钉钉群机器人 Webhook 地址。' },
+  feishu: { ph: 'https://open.feishu.cn/open-apis/bot/v2/hook/...', tip: '飞书群机器人 Webhook 地址。' },
+  pushplus: { ph: 'PushPlus token（或 token|群组编码）', tip: '填 PushPlus token；可选 |群组编码。也可填 JSON：{"token":"...","template":"html"}（默认纯文本，标题单独传不重复）。' },
+  bark: { ph: 'https://api.day.app/你的key', tip: '填 Bark 推送地址或仅填设备 key；标题与正文分开传，正文不重复标题。' },
+  email: { ph: 'admin@example.com', tip: '发件服务器用下方「访问与通知」里的 SMTP 配置。' },
+};
+function syncRuleTargetHint() {
+  const ch = $('#rmCh'), inp = $('#rmTarget'), hint = $('#rmTargetHint');
+  if (!ch || !inp || !hint) return;
+  const h = RULE_TARGET_HINTS[ch.value] || { ph: '', tip: '' };
+  inp.placeholder = h.ph;
+  hint.textContent = h.tip;
+}
+
 function openRuleModal(rule) {
-  const r = rule || { name: '', enabled: true, host: '', sev_max: 3, keyword: '', window_sec: 300, threshold: 3, cooldown: 900, channel: 'webhook', target: '' };
+  const r = rule || { name: '', enabled: true, host: '', sev_max: 7, keyword: '', exclude: '', merge_sec: 60, cooldown: 300, channel: 'webhook', target: '' };
   const hostOpts = ['<option value="">全部设备</option>']
     .concat(state.devices.map(d => `<option value="${esc(d.host)}">${esc(d.alias || d.host)}</option>`)).join('');
   $('#modal').innerHTML = `
@@ -649,25 +677,31 @@ function openRuleModal(rule) {
           <input type="text" id="rmHost" list="rmHostList" value="${esc(r.host)}" placeholder="全部设备或 router-*">
           <datalist id="rmHostList">${hostOpts}</datalist>
         </label>
-        <label class="fld"><span>级别不高于</span>
-          <select id="rmSev">${SEV.map((n, i) => `<option value="${i}" ${i === r.sev_max ? 'selected' : ''}>${n} 及更严重</option>`).join('')}</select>
+        <label class="fld"><span>级别不高于（过滤用，通知里不显示级别）</span>
+          <select id="rmSev">${SEV.map((n, i) => `<option value="${i}" ${i === r.sev_max ? 'selected' : ''}>${i === 7 ? '全部级别（不限）' : n + ' 及更严重'}</option>`).join('')}</select>
         </label>
       </div>
-      <label class="fld"><span>关键词（可留空，支持空格分词）</span><input type="text" id="rmKw" value="${esc(r.keyword)}" placeholder="error OOM"></label>
+      <label class="fld"><span>关键词（空格分隔 = 且，一条日志需同时包含所有词；留空 = 不过滤，可用于推送全部日志）</span>
+        <input type="text" id="rmKw" value="${esc(r.keyword)}" placeholder="例如：ssh 失败">
+      </label>
+      <label class="fld"><span>排除词（空格分隔，含任意一个词就不推送）</span>
+        <input type="text" id="rmEx" value="${esc(r.exclude || '')}" placeholder="例如：普通登录规则填 ssh，即可排除 SSH 登录">
+      </label>
       <div class="row2">
-        <label class="fld"><span>统计窗口（秒）</span><input type="number" id="rmWin" value="${r.window_sec}" min="30"></label>
-        <label class="fld"><span>触发阈值（条）</span><input type="number" id="rmTh" value="${r.threshold}" min="1"></label>
+        <label class="fld"><span>合并窗口（秒，默认 60；窗口内相同命中合并成一条）</span><input type="number" id="rmMerge" value="${r.merge_sec || 60}" min="1" max="3600"></label>
+        <label class="fld"><span>重复提醒冷却（分钟，默认 5）</span><input type="number" id="rmCool" value="${Math.max(1, Math.round((r.cooldown || 300) / 60))}" min="1"></label>
       </div>
       <div class="row2">
-        <label class="fld"><span>冷却（分钟）</span><input type="number" id="rmCool" value="${Math.round(r.cooldown / 60)}" min="1"></label>
         <label class="fld"><span>通知通道</span>
           <select id="rmCh">
-            ${[['webhook', '通用 Webhook'], ['wecom', '企业微信机器人'], ['dingtalk', '钉钉机器人'], ['feishu', '飞书机器人'], ['email', '邮件']]
-      .map(([v, n]) => `<option value="${v}" ${v === r.channel ? 'selected' : ''}>${n}</option>`).join('')}
+            ${RULE_CHANNELS.map(([v, n]) => `<option value="${v}" ${v === r.channel ? 'selected' : ''}>${n}</option>`).join('')}
           </select>
         </label>
+        <label class="fld"><span>通知目标（随通道变化）</span>
+          <input type="text" id="rmTarget" value="${esc(r.target)}" placeholder="">
+          <span class="hint-tip" id="rmTargetHint"></span>
+        </label>
       </div>
-      <label class="fld"><span>通知目标（Webhook 地址 / 邮箱）</span><input type="text" id="rmTarget" value="${esc(r.target)}" placeholder="https://... 或 admin@example.com"></label>
       <label class="check"><input type="checkbox" id="rmOn" ${r.enabled ? 'checked' : ''}>启用这条规则</label>
     </div>
     <div class="actions">
@@ -675,6 +709,8 @@ function openRuleModal(rule) {
       <button class="btn" id="rmSave">保存</button>
     </div>`;
   $('#mask').classList.add('show');
+  $('#rmCh').onchange = syncRuleTargetHint;
+  syncRuleTargetHint();
   $('#rmCancel').onclick = closeModal;
   $('#rmSave').onclick = async () => {
     const payload = {
@@ -684,9 +720,9 @@ function openRuleModal(rule) {
       host: $('#rmHost').value.trim(),
       sev_max: Number($('#rmSev').value),
       keyword: $('#rmKw').value.trim(),
-      window_sec: Number($('#rmWin').value) || 300,
-      threshold: Number($('#rmTh').value) || 1,
-      cooldown: (Number($('#rmCool').value) || 15) * 60,
+      exclude: $('#rmEx').value.trim(),
+      merge_sec: Number($('#rmMerge').value) || 60,
+      cooldown: (Number($('#rmCool').value) || 5) * 60,
       channel: $('#rmCh').value,
       target: $('#rmTarget').value.trim(),
     };
@@ -1085,6 +1121,7 @@ async function loadConfig() {
     $('#cfPass').value = '';
     $('#cfPass').placeholder = sec.web_password_set
       ? '已设置：留空表示不修改' : '仅在直连端口时生效';
+    $('#cfPushInterval').value = c.push_min_interval_sec || 5;
     $('#cfSMTPHost').value = c.smtp_host || '';
     $('#cfSMTPPort').value = c.smtp_port || '';
     $('#cfSMTPUser').value = c.smtp_user || '';
@@ -1314,6 +1351,7 @@ async function saveConfig() {
     web_password: $('#cfPass').value,
     clear_web_password: state.clearWebPass === true,
     clear_smtp_pass: state.clearSMTPPass === true,
+    push_min_interval_sec: Number($('#cfPushInterval').value) || 5,
     smtp_host: $('#cfSMTPHost').value.trim(),
     smtp_port: Number($('#cfSMTPPort').value) || 0,
     smtp_user: $('#cfSMTPUser').value.trim(),

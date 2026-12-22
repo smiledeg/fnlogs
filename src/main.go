@@ -62,12 +62,14 @@ func main() {
 	hub := NewHub()
 	ing := NewIngestor(store, hub)
 	fnSys := newFnSyslogSyncer(store)
-	app := &App{store: store, hub: hub, ing: ing, fnSys: fnSys, webV6: &webIPv6{port: *port}}
+	ae := NewAlertEngine(store)
+	store.SetOnInsert(ae.onInsert)
+	app := &App{store: store, hub: hub, ing: ing, fnSys: fnSys, webV6: &webIPv6{port: *port}, alert: ae}
 	ing.Apply(getCfg())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	(&AlertEngine{store: store}).Start(ctx)
+	ae.Start(ctx)
 	go retentionLoop(ctx, store)
 	go archiveLoop(ctx, store)
 	go reportLoop(ctx, store)

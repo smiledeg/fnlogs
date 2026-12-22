@@ -46,6 +46,10 @@ type Store struct {
 
 	rowsCache atomic.Int64 // 行数缓存（30 秒），归档/清空后失效
 	rowsAt    atomic.Int64
+
+	// 日志入库钩子（告警规则实时匹配用），由 AlertEngine 注册
+	hookMu   sync.RWMutex
+	onInsert func([]Entry)
 }
 
 type aggKey struct {
@@ -397,6 +401,12 @@ func (s *Store) migrate() error {
 	if err := s.ensureColumn("alerts", "advice", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := s.ensureColumn("rules", "exclude", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("rules", "merge_sec", "INTEGER NOT NULL DEFAULT 60"); err != nil {
+		return err
+	}
 	if err := s.migrateStructure(); err != nil {
 		return err
 	}
@@ -630,6 +640,8 @@ func (s *Store) insertBatch(batch []Entry) error {
 		if c, ok := canon[host]; ok && c != "" {
 			host = c
 		}
+		batch[i].Host = host
+		batch[i].TS = time.UnixMilli(ts)
 		// 正常解析出来的 msg 就是原始报文的尾部，再存一份 raw 纯属重复（实测占 17% 空间）。
 		// 只有解析失败/格式异常（msg 不是 raw 的结尾）才保留原文，便于排查。
 		raw := e.Raw
@@ -705,9 +717,23 @@ func (s *Store) insertBatch(batch []Entry) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	// 入库成功后通知告警引擎（传入副本，避免调用方复用底层数组）
+	s.hookMu.RLock()
+	fn := s.onInsert
+	s.hookMu.RUnlock()
+	if fn != nil {
+		fn(append([]Entry(nil), batch...))
+	}
 	s.ingested.Add(int64(len(batch)))
 	s.bumpRate(len(batch))
 	return nil
+}
+
+// SetOnInsert 注册日志成功入库后的回调（当前用于告警规则实时匹配）。
+func (s *Store) SetOnInsert(fn func([]Entry)) {
+	s.hookMu.Lock()
+	s.onInsert = fn
+	s.hookMu.Unlock()
 }
 
 func (s *Store) bumpRate(n int) {

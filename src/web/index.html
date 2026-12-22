@@ -196,7 +196,7 @@
       <div class="toolbar">
         <button class="btn" id="ruleNew">新建规则</button>
         <button class="btn ghost" id="alertsBtn">告警记录</button>
-        <span class="hint-tip" style="margin-left:auto">规则每 15 秒评估一次，冷却期内不重复通知</span>
+        <span class="hint-tip" style="margin-left:auto">新日志入库实时匹配关键词，命中进入合并队列后统一推送；重复提醒冷却期内不再打扰</span>
       </div>
       <div id="ruleList" class="grid" style="grid-template-columns:repeat(auto-fill,minmax(340px,1fr))"></div>
       <div class="card" id="alertCard" style="margin-top:14px;display:none">
@@ -405,6 +405,10 @@
                 <input type="password" id="cfPass" style="flex:1" placeholder="仅在直连端口时生效；已设置时留空=不改">
                 <button class="btn ghost sm" id="cfPassClear" type="button">清除</button>
               </div>
+            </label>
+            <label class="fld"><span>全局推送最小间隔（秒，1-600，默认 5）</span>
+              <input type="number" id="cfPushInterval" min="1" max="600" placeholder="5">
+              <span class="hint-tip">所有告警规则与推送通道共用这一频率上限，避免触发 PushPlus / 企业微信等平台的限流；调大后多条告警会依次排队发送。</span>
             </label>
             <div class="row2">
               <label class="fld"><span>SMTP 服务器</span><input type="text" id="cfSMTPHost" placeholder="smtp.example.com"></label>

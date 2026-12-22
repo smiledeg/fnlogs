@@ -1,16 +1,18 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"crypto/sha1"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"net"
-	"net/http"
 	"net/smtp"
+	"path"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,8 +23,13 @@ func compileRegex(p string) (*regexp.Regexp, error) {
 	return regexp.Compile(p)
 }
 
-// Rule 是一条告警规则：在 window_sec 秒内，满足 设备/级别/关键词 的条数达到
-// threshold 就触发一次通知，cooldown 秒内不重复打扰。
+// Rule 是一条日志推送规则：新日志入库时实时匹配，命中关键词即可进入合并窗口，
+// 到点后推送一次；窗口内相同命中（同设备+同程序+同内容）合并成一条带计数的通知。
+//   - Keyword：空格分隔的多个词按「且」匹配（同一条日志必须同时包含所有词）；留空=不过滤
+//   - Exclude：空格分隔的排除词，命中任意一个就不推送
+//   - MergeSec：合并窗口（秒，默认 60）
+//   - Cooldown：同一命中推送后的重复提醒冷却（秒，默认 300）
+// 旧的 WindowSec/Threshold 字段保留在库中兼容旧配置，但不再参与匹配。
 type Rule struct {
 	ID        int64  `json:"id"`
 	Name      string `json:"name"`
@@ -30,8 +37,10 @@ type Rule struct {
 	Host      string `json:"host"`
 	SevMax    int    `json:"sev_max"`
 	Keyword   string `json:"keyword"`
-	WindowSec int    `json:"window_sec"`
-	Threshold int    `json:"threshold"`
+	Exclude   string `json:"exclude"`
+	WindowSec int    `json:"window_sec,omitempty"`
+	Threshold int    `json:"threshold,omitempty"`
+	MergeSec  int    `json:"merge_sec"`
 	Cooldown  int    `json:"cooldown"`
 	Channel   string `json:"channel"`
 	Target    string `json:"target"`
@@ -52,7 +61,8 @@ type Alert struct {
 }
 
 func (s *Store) Rules() ([]Rule, error) {
-	rows, err := s.db.Query(`SELECT id,name,enabled,host,sev_max,keyword,window_sec,threshold,cooldown,channel,target,last_fire,last_count,fired
+	rows, err := s.db.Query(`SELECT id,name,enabled,host,sev_max,keyword,COALESCE(exclude,''),
+		window_sec,threshold,COALESCE(merge_sec,60),cooldown,channel,target,last_fire,last_count,fired
 		FROM rules ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -62,8 +72,9 @@ func (s *Store) Rules() ([]Rule, error) {
 	for rows.Next() {
 		var r Rule
 		var en int
-		if err := rows.Scan(&r.ID, &r.Name, &en, &r.Host, &r.SevMax, &r.Keyword, &r.WindowSec, &r.Threshold,
-			&r.Cooldown, &r.Channel, &r.Target, &r.LastFire, &r.LastCount, &r.Fired); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &en, &r.Host, &r.SevMax, &r.Keyword, &r.Exclude,
+			&r.WindowSec, &r.Threshold, &r.MergeSec, &r.Cooldown, &r.Channel, &r.Target,
+			&r.LastFire, &r.LastCount, &r.Fired); err != nil {
 			return nil, err
 		}
 		r.Enabled = en != 0
@@ -73,20 +84,28 @@ func (s *Store) Rules() ([]Rule, error) {
 }
 
 func (s *Store) SaveRule(r Rule) (int64, error) {
+	r.Name = strings.TrimSpace(r.Name)
 	if r.Name == "" {
 		r.Name = "未命名规则"
 	}
+	r.Keyword = strings.TrimSpace(r.Keyword)
+	r.Exclude = strings.TrimSpace(r.Exclude)
+	r.Host = strings.TrimSpace(r.Host)
+	r.Target = strings.TrimSpace(r.Target)
 	if r.WindowSec <= 0 {
-		r.WindowSec = 300
+		r.WindowSec = 60
 	}
 	if r.Threshold <= 0 {
 		r.Threshold = 1
 	}
+	if r.MergeSec <= 0 {
+		r.MergeSec = 60
+	}
 	if r.Cooldown <= 0 {
-		r.Cooldown = 900
+		r.Cooldown = 300
 	}
 	if r.SevMax < 0 || r.SevMax > 7 {
-		r.SevMax = 3
+		r.SevMax = 7
 	}
 	en := 0
 	if r.Enabled {
@@ -96,14 +115,16 @@ func (s *Store) SaveRule(r Rule) (int64, error) {
 		r.Channel = "webhook"
 	}
 	if r.ID > 0 {
-		_, err := s.db.Exec(`UPDATE rules SET name=?,enabled=?,host=?,sev_max=?,keyword=?,window_sec=?,threshold=?,
-			cooldown=?,channel=?,target=? WHERE id=?`,
-			r.Name, en, r.Host, r.SevMax, r.Keyword, r.WindowSec, r.Threshold, r.Cooldown, r.Channel, r.Target, r.ID)
+		_, err := s.db.Exec(`UPDATE rules SET name=?,enabled=?,host=?,sev_max=?,keyword=?,exclude=?,
+			window_sec=?,threshold=?,merge_sec=?,cooldown=?,channel=?,target=? WHERE id=?`,
+			r.Name, en, r.Host, r.SevMax, r.Keyword, r.Exclude, r.WindowSec, r.Threshold,
+			r.MergeSec, r.Cooldown, r.Channel, r.Target, r.ID)
 		return r.ID, err
 	}
-	res, err := s.db.Exec(`INSERT INTO rules(name,enabled,host,sev_max,keyword,window_sec,threshold,cooldown,channel,target)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		r.Name, en, r.Host, r.SevMax, r.Keyword, r.WindowSec, r.Threshold, r.Cooldown, r.Channel, r.Target)
+	res, err := s.db.Exec(`INSERT INTO rules(name,enabled,host,sev_max,keyword,exclude,window_sec,threshold,merge_sec,cooldown,channel,target)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.Name, en, r.Host, r.SevMax, r.Keyword, r.Exclude, r.WindowSec, r.Threshold,
+		r.MergeSec, r.Cooldown, r.Channel, r.Target)
 	if err != nil {
 		return 0, err
 	}
@@ -166,156 +187,322 @@ func (s *Store) ClearAlerts() error {
 	return err
 }
 
-// ---------- 告警引擎 ----------
+// ---------- 告警推送引擎（入库实时匹配 + 合并窗口 + 冷却 + 全局限速） ----------
+
+type pushJob struct {
+	key     string
+	rule    Rule
+	entry   Entry
+	count   int
+	firstMs int64
+	lastMs  int64
+}
+
+type pendingBatch struct {
+	key      string
+	rule     Rule
+	entry    Entry
+	firstMs  int64
+	lastMs   int64
+	count    int
+	deadline time.Time
+}
 
 type AlertEngine struct {
 	store *Store
+	in    chan Entry
+	out   chan pushJob
+
+	mu         sync.Mutex
+	rules      []Rule
+	rulesAt    time.Time
+	pending    map[string]*pendingBatch
+	lastNotify map[string]int64 // 指纹 -> 上次推送时间（冷却）
+	lastGlobal int64            // 全局上次发送时间（全局限速）
 }
 
+func NewAlertEngine(s *Store) *AlertEngine {
+	return &AlertEngine{
+		store:      s,
+		in:         make(chan Entry, 8192),
+		out:        make(chan pushJob, 2048),
+		pending:    map[string]*pendingBatch{},
+		lastNotify: map[string]int64{},
+	}
+}
+
+// Start 注册入库钩子并启动匹配/发送协程。
 func (e *AlertEngine) Start(ctx context.Context) {
-	go func() {
-		t := time.NewTicker(15 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				e.tick()
+	e.Reload()
+	e.store.SetOnInsert(e.onInsert)
+	go e.loop(ctx)
+	go e.sender(ctx)
+}
+
+func (e *AlertEngine) onInsert(entries []Entry) {
+	for _, en := range entries {
+		select {
+		case e.in <- en:
+		default:
+			// 极端洪峰下宁可丢匹配，也不阻塞数据库写入
+		}
+	}
+}
+
+func (e *AlertEngine) Reload() {
+	if rules, err := e.store.Rules(); err == nil {
+		e.mu.Lock()
+		e.rules = rules
+		e.rulesAt = time.Now()
+		e.mu.Unlock()
+	}
+}
+
+func (e *AlertEngine) getRules() []Rule {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	snap := append([]Rule(nil), e.rules...)
+	return snap
+}
+
+func (e *AlertEngine) loop(ctx context.Context) {
+	tick := time.NewTicker(300 * time.Millisecond)
+	defer tick.Stop()
+	reload := time.NewTicker(3 * time.Second)
+	defer reload.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ent := <-e.in:
+			e.handleEntry(ent)
+		case <-tick.C:
+			e.flushDue()
+		case <-reload.C:
+			e.Reload()
+			e.flushDue()
+		}
+	}
+}
+
+// matchRule 判断一条日志是否命中规则：
+// 设备通配符 + 级别上限 + 关键词（空格分词=全部包含）+ 排除词（任一包含即排除）。
+func matchRule(r Rule, e Entry) bool {
+	if !r.Enabled {
+		return false
+	}
+	if e.Severity > r.SevMax {
+		return false
+	}
+	if r.Host != "" {
+		okHost, _ := path.Match(strings.ToLower(r.Host), strings.ToLower(e.Host))
+		okIP := false
+		if e.IP != "" {
+			okIP, _ = path.Match(strings.ToLower(r.Host), strings.ToLower(e.IP))
+		}
+		if !okHost && !okIP {
+			return false
+		}
+	}
+	msg := strings.ToLower(e.Msg)
+	if r.Keyword != "" {
+		for _, kw := range strings.Fields(r.Keyword) {
+			if kw != "" && !strings.Contains(msg, strings.ToLower(kw)) {
+				return false
 			}
 		}
-	}()
+	}
+	if r.Exclude != "" {
+		for _, ex := range strings.Fields(r.Exclude) {
+			if ex != "" && strings.Contains(msg, strings.ToLower(ex)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
-func (e *AlertEngine) tick() {
-	rules, err := e.store.Rules()
-	if err != nil {
+// entryFingerprint 相同命中判定：同一规则 + 同一设备/IP/程序 + 相同日志内容（压缩空白）。
+func entryFingerprint(ruleID int64, e Entry) string {
+	msg := strings.ToLower(strings.Join(strings.Fields(e.Msg), " "))
+	h := sha1.Sum([]byte(fmt.Sprintf("%d|%s|%s|%s|%s", ruleID, e.Host, e.IP, e.App, msg)))
+	return hex.EncodeToString(h[:])
+}
+
+func (e *AlertEngine) handleEntry(ent Entry) {
+	now := time.Now()
+	nowMs := now.UnixMilli()
+	if ent.TSMs <= 0 {
+		if !ent.TS.IsZero() {
+			ent.TSMs = ent.TS.UnixMilli()
+		} else {
+			ent.TS = now
+			ent.TSMs = nowMs
+		}
+	}
+	rules := e.getRules()
+	if len(rules) == 0 {
 		return
 	}
-	now := time.Now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	for _, r := range rules {
-		if !r.Enabled {
+		if !matchRule(r, ent) {
 			continue
 		}
-		if r.LastFire > 0 && now.UnixMilli()-r.LastFire < int64(r.Cooldown)*1000 {
-			continue
+		fp := entryFingerprint(r.ID, ent)
+		if last, ok := e.lastNotify[fp]; ok && nowMs-last < int64(r.Cooldown)*1000 {
+			continue // 重复提醒冷却期内：不重复推送
 		}
-		count, sample, err := e.count(r, now)
-		if err != nil {
-			continue
-		}
-		if count < int64(r.Threshold) {
-			continue
-		}
-		msg := fmt.Sprintf("规则「%s」在 %d 秒内命中 %d 条（阈值 %d）。最新一条：%s",
-			r.Name, r.WindowSec, count, r.Threshold, truncate(sample, 200))
-		ok := true
-		if err := e.notify(r, count, msg); err != nil {
-			ok = false
-			msg += "\n通知失败：" + err.Error()
-		}
-		res, _ := e.store.db.Exec(`INSERT INTO alerts(rule_id,ts,name,count,message,ok) VALUES(?,?,?,?,?,?)`,
-			r.ID, now.UnixMilli(), r.Name, count, msg, boolInt(ok))
-		_, _ = e.store.db.Exec(`UPDATE rules SET last_fire=?, last_count=?, fired=fired+1 WHERE id=?`,
-			now.UnixMilli(), count, r.ID)
-		// 开了「新告警自动 AI 分析」就后台跑一次，不阻塞告警与通知
-		if cfg := getCfg(); cfg.AIAutoAlert && aiConfigured(cfg) && res != nil {
-			if aid, err := res.LastInsertId(); err == nil && aid > 0 {
-				a := Alert{ID: aid, RuleID: r.ID, TS: now.UnixMilli(), Name: r.Name, Count: count, Message: msg, OK: ok}
-				go func() {
-					if _, err := AnalyzeAlert(e.store, a); err != nil {
-						log.Printf("告警 AI 分析失败: %v", err)
-					}
-				}()
+		b := e.pending[fp]
+		if b == nil {
+			merge := r.MergeSec
+			if merge <= 0 {
+				merge = 60
 			}
+			e.pending[fp] = &pendingBatch{
+				key: fp, rule: r, entry: ent,
+				firstMs: ent.TSMs, lastMs: ent.TSMs, count: 1,
+				deadline: now.Add(time.Duration(merge) * time.Second),
+			}
+			continue
+		}
+		// 合并窗口内的相同命中：累计条数、更新最新样本与时间范围
+		b.count++
+		b.entry = ent
+		if ent.TSMs < b.firstMs || b.firstMs <= 0 {
+			b.firstMs = ent.TSMs
+		}
+		if ent.TSMs > b.lastMs || b.lastMs <= 0 {
+			b.lastMs = ent.TSMs
 		}
 	}
 }
 
-func (e *AlertEngine) count(r Rule, now time.Time) (int64, string, error) {
-	from := now.Add(-time.Duration(r.WindowSec) * time.Second).UnixMilli()
-	q := `SELECT COUNT(*) FROM logs l WHERE l.ts>=? AND l.severity<=?`
-	args := []any{from, r.SevMax}
-	if r.Host != "" {
-		q += ` AND (l.host GLOB ? OR l.ip GLOB ?)`
-		args = append(args, r.Host, r.Host)
-	}
-	if r.Keyword != "" {
-		for _, t := range splitTerms(r.Keyword) {
-			if len([]rune(t)) >= 3 {
-				q += ` AND l.id IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ?)`
-				args = append(args, quoteFTS(t))
-			} else {
-				q += ` AND l.msg LIKE ?`
-				args = append(args, "%"+t+"%")
-			}
+func (e *AlertEngine) flushDue() {
+	now := time.Now()
+	e.mu.Lock()
+	var jobs []pushJob
+	for k, b := range e.pending {
+		if !now.Before(b.deadline) {
+			jobs = append(jobs, pushJob{key: b.key, rule: b.rule, entry: b.entry, count: b.count, firstMs: b.firstMs, lastMs: b.lastMs})
+			delete(e.pending, k)
+			// 进入冷却：后续相同命中不再入队（即使还在发送队列里等待全局限速）
+			e.lastNotify[b.key] = now.UnixMilli()
 		}
 	}
-	var n int64
-	if err := e.store.db.QueryRow(q, args...).Scan(&n); err != nil {
-		return 0, "", err
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i].firstMs < jobs[j].firstMs })
+	e.mu.Unlock()
+	for _, job := range jobs {
+		select {
+		case e.out <- job:
+		default:
+			log.Printf("告警推送队列已满，丢弃一条通知（规则 %s）", job.rule.Name)
+		}
 	}
-	var sample string
-	if n > 0 {
-		sq := strings.Replace(q, "SELECT COUNT(*)", "SELECT l.msg", 1)
-		sq += ` ORDER BY l.ts DESC LIMIT 1`
-		_ = e.store.db.QueryRow(sq, args...).Scan(&sample)
-	}
-	return n, sample, nil
 }
 
-func (e *AlertEngine) notify(r Rule, count int64, msg string) error {
+func (e *AlertEngine) sender(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-e.out:
+			e.processJob(ctx, job)
+		}
+	}
+}
+
+func (e *AlertEngine) processJob(ctx context.Context, job pushJob) {
 	cfg := getCfg()
-	title := "飞牛日志中心 · " + r.Name
-	switch r.Channel {
-	case "email":
-		return sendMail(cfg, r.Target, title, msg)
-	case "wecom":
-		return postJSON(r.Target, map[string]any{
-			"msgtype": "text",
-			"text":    map[string]string{"content": title + "\n" + msg},
-		})
-	case "dingtalk":
-		return postJSON(r.Target, map[string]any{
-			"msgtype": "text",
-			"text":    map[string]string{"content": title + "\n" + msg},
-		})
-	case "feishu":
-		return postJSON(r.Target, map[string]any{
-			"msg_type": "text",
-			"content":  map[string]string{"text": title + "\n" + msg},
-		})
-	default: // webhook
-		return postJSON(r.Target, map[string]any{
-			"app":     "fnlogs",
-			"rule":    r.Name,
-			"host":    r.Host,
-			"count":   count,
-			"window":  r.WindowSec,
-			"ts":      time.Now().UnixMilli(),
-			"message": msg,
-		})
+	// 全局最小发送间隔：所有规则/通道共用，防止推送平台限流
+	gap := time.Duration(clampPushInterval(cfg.PushMinIntervalSec)) * time.Second
+	e.mu.Lock()
+	last := e.lastGlobal
+	e.mu.Unlock()
+	if last > 0 {
+		if wait := gap - time.Since(time.UnixMilli(last)); wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+		}
+	}
+	msg := buildPushMessage(e.store, job.rule, job.entry, job.count, job.firstMs, job.lastMs)
+	err := sendPushNotification(cfg, job.rule.Channel, job.rule.Target, msg)
+	sentAt := time.Now().UnixMilli()
+	e.mu.Lock()
+	e.lastGlobal = sentAt
+	if job.key != "" {
+		e.lastNotify[job.key] = sentAt
+	}
+	e.mu.Unlock()
+
+	alertMsg := msg.Body
+	if err != nil {
+		log.Printf("推送失败（规则 %s，通道 %s）：%v", job.rule.Name, job.rule.Channel, err)
+		alertMsg += "\n通知失败：" + err.Error()
+	}
+	res, _ := e.store.db.Exec(`INSERT INTO alerts(rule_id,ts,name,count,message,ok) VALUES(?,?,?,?,?,?)`,
+		job.rule.ID, sentAt, job.rule.Name, job.count, alertMsg, boolInt(err == nil))
+	_, _ = e.store.db.Exec(`UPDATE rules SET last_fire=?, last_count=?, fired=fired+1 WHERE id=?`,
+		sentAt, job.count, job.rule.ID)
+	if cfg.AIAutoAlert && aiConfigured(cfg) && res != nil {
+		if aid, err2 := res.LastInsertId(); err2 == nil && aid > 0 {
+			a := Alert{ID: aid, RuleID: job.rule.ID, TS: sentAt, Name: job.rule.Name, Count: int64(job.count), Message: alertMsg, OK: err == nil}
+			go func() {
+				if _, err := AnalyzeAlert(e.store, a); err != nil {
+					log.Printf("告警 AI 分析失败: %v", err)
+				}
+			}()
+		}
 	}
 }
 
-func postJSON(url string, payload any) error {
-	if url == "" {
-		return fmt.Errorf("通知地址为空")
+// TestRule 发送一条测试通知：优先取最近 24 小时内最新命中日志作为样例，否则使用测试样例。
+// 不影响合并队列与冷却状态。
+func (e *AlertEngine) TestRule(r Rule) (int64, string, error) {
+	cfg := getCfg()
+	if r.Channel == "" {
+		r.Channel = "webhook"
 	}
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return err
+	now := time.Now()
+	sample := Entry{
+		TS: now, TSMs: now.UnixMilli(), Host: "测试设备", App: "fnlogs",
+		Severity: 6, Proto: "test", Msg: "这是一条测试通知",
 	}
-	client := &http.Client{Timeout: 8 * time.Second}
-	resp, err := client.Post(url, "application/json", bytes.NewReader(b))
-	if err != nil {
-		return err
+	var count int64
+	from := now.Add(-24 * time.Hour).UnixMilli()
+	if rows, err := e.store.db.Query(`SELECT ts,host,ip,app,facility,severity,proto,msg FROM logs
+		WHERE ts>=? ORDER BY ts DESC LIMIT 3000`, from); err == nil {
+		for rows.Next() {
+			var en Entry
+			var ts int64
+			var fac, sev int
+			if rows.Scan(&ts, &en.Host, &en.IP, &en.App, &fac, &sev, &en.Proto, &en.Msg) != nil {
+				continue
+			}
+			en.TSMs = ts
+			en.TS = time.UnixMilli(ts)
+			en.Facility = fac
+			en.Severity = sev
+			if matchRule(r, en) {
+				if count == 0 {
+					sample = en
+				}
+				count++
+			}
+		}
+		rows.Close()
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	msg := buildPushMessage(e.store, r, sample, int(count), sample.TSMs, sample.TSMs)
+	if err := sendPushNotification(cfg, r.Channel, r.Target, msg); err != nil {
+		return count, sample.Msg, err
 	}
-	return nil
+	return count, sample.Msg, nil
 }
 
 func sendMail(cfg Config, to, subject, body string) error {

@@ -24,6 +24,7 @@ type App struct {
 	ing   *Ingestor
 	fnSys *FnSyslogSyncer
 	webV6 *webIPv6
+	alert *AlertEngine
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -700,6 +701,9 @@ func (a *App) handleRuleSave(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
+	if a.alert != nil {
+		a.alert.Reload()
+	}
 	writeJSON(w, map[string]any{"ok": true, "id": id})
 }
 
@@ -713,6 +717,9 @@ func (a *App) handleRuleDelete(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
+	if a.alert != nil {
+		a.alert.Reload()
+	}
 	writeJSON(w, map[string]any{"ok": true})
 }
 
@@ -722,14 +729,12 @@ func (a *App) handleRuleTest(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "参数错误")
 		return
 	}
-	eng := &AlertEngine{store: a.store}
-	n, sample, err := eng.count(rule, time.Now())
-	if err != nil {
-		fail(w, 500, err.Error())
-		return
+	eng := a.alert
+	if eng == nil {
+		eng = &AlertEngine{store: a.store}
 	}
-	msg := fmt.Sprintf("最近 %d 秒内命中 %d 条", rule.WindowSec, n)
-	if err := eng.notify(rule, n, msg+"\n样例："+truncate(sample, 200)); err != nil {
+	n, sample, err := eng.TestRule(rule)
+	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "count": n, "error": err.Error(), "sample": sample})
 		return
 	}

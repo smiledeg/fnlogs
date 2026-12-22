@@ -10,7 +10,7 @@ import (
 	"sync"
 )
 
-const appVersion = "1.7.5"
+const appVersion = "1.7.6"
 
 // Config 持久化在 TRIM_PKGETC/config.json，修改后立即生效（监听端口会热重建）。
 type Config struct {
@@ -72,6 +72,9 @@ type Config struct {
 	// 仅分析指定设备（设备 key 列表，空=全部设备）；日报/周报生效
 	ReportDevices []string `json:"report_devices"`
 
+	// 告警推送：全局最小发送间隔（秒），所有规则/通道共用，防止触发推送平台限流
+	PushMinIntervalSec int `json:"push_min_interval_sec"`
+
 	// 邮件通知（规则里选择 email 通道时使用）
 	SMTPHost string `json:"smtp_host"`
 	SMTPPort int    `json:"smtp_port"`
@@ -109,8 +112,9 @@ func defaultCfg() Config {
 		Theme:         "auto",
 		ArchiveDir:    "",
 		AIEnable:      boolPtr(true),
-		AITimeoutSec:  90,
-		ReportHour:    8,
+		AITimeoutSec:   90,
+		ReportHour:     8,
+		PushMinIntervalSec: 5,
 	}
 }
 
@@ -186,6 +190,17 @@ func staticPrefix(pattern string) string {
 
 func boolPtr(b bool) *bool { return &b }
 
+// clampPushInterval 全局最小推送间隔：默认 5 秒，允许 1–600 秒。
+func clampPushInterval(v int) int {
+	if v <= 0 {
+		return 5
+	}
+	if v > 600 {
+		return 600
+	}
+	return v
+}
+
 // aiOn AI 总开关：老配置没有 ai_enable 字段时按开启处理，避免升级后 AI 突然失效
 func aiOn(cfg Config) bool {
 	return cfg.AIEnable == nil || *cfg.AIEnable
@@ -251,6 +266,7 @@ func loadCfg() {
 	if cfg.ReportHour < 0 || cfg.ReportHour > 23 {
 		cfg.ReportHour = 8
 	}
+	cfg.PushMinIntervalSec = clampPushInterval(cfg.PushMinIntervalSec)
 	cfgMu.Lock()
 	curCfg = cfg
 	cfgMu.Unlock()
@@ -280,6 +296,7 @@ func setCfg(c Config) error {
 	if c.ReportHour < 0 || c.ReportHour > 23 {
 		c.ReportHour = 8
 	}
+	c.PushMinIntervalSec = clampPushInterval(c.PushMinIntervalSec)
 	// 去重、去非法端口
 	seen := map[int]bool{c.SyslogPort: true}
 	ports := make([]int, 0, len(c.ExtraPorts))
