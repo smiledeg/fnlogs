@@ -47,5 +47,45 @@
         ]
       }
     ]
+  },
+  {
+    "stepTitle": "访问账号（直连 8622 端口登录）",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "直连端口（http://NAS:8622）上的应用页面、管理接口与日志查询/导出都需要用这里的账密登录（HTTP Basic）；通过飞牛桌面统一网关访问不需要。请设置一个直连用户名和密码（至少 8 位），之后可在应用「设置 → 访问与通知」中修改。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_web_user",
+        "label": "直连用户名",
+        "initValue": "admin",
+        "rules": [
+          {
+            "required": true,
+            "message": "请填写直连用户名"
+          },
+          {
+            "pattern": "^[A-Za-z0-9_.-]{1,32}$",
+            "message": "用户名 1-32 位，仅支持字母、数字、点、下划线、短横线"
+          }
+        ]
+      },
+      {
+        "type": "password",
+        "field": "wizard_web_pass",
+        "label": "直连访问密码（至少 8 位）",
+        "rules": [
+          {
+            "required": true,
+            "message": "请设置直连访问密码"
+          },
+          {
+            "pattern": "^[!-~]{8,64}$",
+            "message": "密码 8-64 位，仅支持可见 ASCII 字符且不含空格"
+          }
+        ]
+      }
+    ]
   }
 ]

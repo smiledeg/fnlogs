@@ -1,6 +1,24 @@
 #!/bin/bash
-# 升级前：停掉旧进程，避免端口与数据库被占用
+# 升级前：停掉旧进程，避免端口与数据库被占用，并保存升级向导里的直连访问账密
 set -u
+APPNAME="${TRIM_APPNAME:-fnlogs}"
+ETC="${TRIM_PKGETC:-/var/apps/$APPNAME/etc}"
+VAR="${TRIM_PKGVAR:-/var/apps/$APPNAME/var}"
+mkdir -p "$ETC" "$VAR" 2>/dev/null
 DIR="$(cd "$(dirname "$0")" && pwd)"
 "$DIR/main" stop >/dev/null 2>&1
+
+# 向导收集的直连访问账密：写入临时引导文件（0600），应用首次启动时加密写入 config.json 并删除
+if [ -n "${wizard_web_user:-}" ] || [ -n "${wizard_web_pass:-}" ]; then
+  U="${wizard_web_user:-admin}"
+  P="${wizard_web_pass:-}"
+  case "$U" in ''|*:*|*[[:space:]]*) U=admin ;; esac
+  if [ "${#P}" -ge 8 ] && [ "${#P}" -le 64 ]; then
+    umask 077
+    printf 'user=%s\npass=%s\n' "$U" "$P" > "$ETC/direct_auth.bootstrap.tmp" 2>/dev/null && \
+      mv -f "$ETC/direct_auth.bootstrap.tmp" "$ETC/direct_auth.bootstrap" 2>/dev/null
+    chown fnlogs:fnlogs "$ETC/direct_auth.bootstrap" 2>/dev/null || true
+    chmod 600 "$ETC/direct_auth.bootstrap" 2>/dev/null || true
+  fi
+fi
 exit 0

@@ -82,6 +82,7 @@ func main() {
 
 	srv := &http.Server{
 		Handler:           app.Routes(),
+		ConnContext:       connContext,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}

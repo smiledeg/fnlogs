@@ -3,7 +3,8 @@
 把这台飞牛 NAS 变成局域网里的 **syslog 服务器 + 日志归档库**：路由器、交换机、AP、摄像头、Linux 主机、Docker 容器的日志统一收进来，长期落盘，按天/按容量自动清理，用浏览器就能检索、看实时流、配告警。
 
 - 下载：见 [Releases](https://github.com/smiledeg/fnlogs/releases)（`fnlogs_<版本>_all.fpk`，x86_64 + arm64 双架构）
-- 入口：`http://<NAS>:8622/app/fnlogs/`，或飞牛桌面图标（走统一网关 `/app/fnlogs`）
+- 入口：飞牛桌面图标（走统一网关 `/app/fnlogs`，免二次登录）；直连 `http://<NAS>:8622/app/fnlogs/` 需要 **HTTP Basic 账密**（安装/升级向导会引导设置直连用户名与密码，之后可在设置页「访问与通知」修改）
+- **直连访问鉴权**：8622 端口上的所有页面、管理接口与日志查询/导出接口默认都要求登录（HTTP Basic）；只有自带 Token 校验的 `POST /api/ingest` 写入端点除外。直连请求不信任 `X-Trim-*` 头（防伪造），只有经统一网关 Unix Socket 转发的请求才复用 NAS 登录态。安装/升级向导收集的账密由应用启动时加密写入 `config.json` 并删除临时引导文件；未设置时启动会自动生成随机密码（不显示，需在网关页面设置新密码后使用直连）
 - 数据：`/vol1/@appdata/fnlogs/logs.db`（SQLite 单文件，含 WAL）
 
 ---

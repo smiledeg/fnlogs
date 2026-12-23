@@ -1118,9 +1118,15 @@ async function loadConfig() {
     $('#cfDNS').checked = !!c.reverse_dns;
     $('#cfRet').value = c.retention_days;
     $('#cfMax').value = c.max_db_mb;
+    $('#cfUser').value = c.web_user || 'admin';
     $('#cfPass').value = '';
     $('#cfPass').placeholder = sec.web_password_set
-      ? '已设置：留空表示不修改' : '仅在直连端口时生效';
+      ? '已设置：留空表示不修改' : '直连登录密码；留空=不改';
+    if ($('#cfPassHint')) {
+      $('#cfPassHint').textContent = sec.web_password_default
+        ? '直连端口当前使用自动生成的随机密码（尚未由你设置）。请在「直连访问密码」填写至少 8 位的新密码并保存，随后即可用上面的用户名 + 新密码登录直连地址；通过飞牛桌面统一网关访问不需要。'
+        : '直连端口（如 http://NAS:8622/app/fnlogs/）的管理、日志查询/导出接口必须用上面的用户名与密码登录（HTTP Basic）；通过飞牛桌面统一网关访问不需要。安装/升级向导里也会引导设置这里。';
+    }
     $('#cfPushInterval').value = c.push_min_interval_sec || 5;
     $('#cfSMTPHost').value = c.smtp_host || '';
     $('#cfSMTPPort').value = c.smtp_port || '';
@@ -1348,6 +1354,7 @@ async function saveConfig() {
     reverse_dns: $('#cfDNS').checked,
     retention_days: Number($('#cfRet').value) || 30,
     max_db_mb: Number($('#cfMax').value) || 8192,
+    web_user: ($('#cfUser').value || '').trim() || 'admin',
     web_password: $('#cfPass').value,
     clear_web_password: state.clearWebPass === true,
     clear_smtp_pass: state.clearSMTPPass === true,
@@ -1383,6 +1390,10 @@ async function saveConfig() {
     state.clearAIKey = false;
     const bad = Object.entries(r.status || {}).filter(([, v]) => v !== '监听中');
     toast(bad.length ? '已保存，但部分通道未启动：' + bad.map(([k, v]) => k + ' ' + v).join('；') : '设置已保存并生效');
+    // 直连账密变更后浏览器缓存的旧 Basic 凭据会失效，刷新页面重新走认证（网关访问则无影响）
+    const userNow = ($('#cfUser').value || '').trim() || 'admin';
+    const credsChanged = !!$('#cfPass').value.trim() || state.clearWebPass === true || userNow !== ((state.cfg && state.cfg.web_user) || 'admin');
+    if (credsChanged) { setTimeout(() => location.reload(), 800); return; }
     loadConfig();
   } catch (e) { toast('保存失败：' + e.message, true); }
 }
@@ -1404,8 +1415,8 @@ function uiDialog(opt) {
           <select data-fid="${esc(f.id)}">${opts}</select></label>`;
       }
       return `<label class="fld"><span>${esc(f.label)}</span>
-        <input type="text" data-fid="${esc(f.id)}" value="${esc(f.value || '')}"
-               placeholder="${esc(f.placeholder || '')}"></label>`;
+        <input type="${f.type === 'password' ? 'password' : 'text'}" data-fid="${esc(f.id)}" value="${esc(f.value || '')}"
+               placeholder="${esc(f.placeholder || '')}" ${f.type === 'password' ? 'autocomplete="new-password"' : ''}></label>`;
     }).join('');
     wrap.innerHTML = `
       <div class="modal">
@@ -1691,7 +1702,7 @@ function bindEvents() {
   $('#cfToken').addEventListener('input', renderIngestCode);
 
   $('#cfPassClear').onclick = async () => {
-    if (!(await uiConfirm('清除直连访问密码？之后直连端口将不再校验密码。', '清除'))) return;
+    if (!(await uiConfirm('随机重置直连访问密码？旧密码立即失效，重置后的随机密码不会显示；如需继续使用直连地址，请随后在密码框填写新密码并保存。', '随机重置'))) return;
     state.clearWebPass = true;
     saveConfig();
   };

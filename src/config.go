@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 const appVersion = "1.7.6"
@@ -41,8 +42,12 @@ type Config struct {
 	// 设备归并：同一台设备换 IP（DHCP）后自动识别为同一台
 	AutoMerge      bool `json:"auto_merge"`
 	MergeWindowMin int  `json:"merge_window_min"`
-	WebPass    string `json:"web_password"`
-	Theme      string `json:"theme"`
+	// 直连端口访问账号：Web 8622 等直连请求必须用这套账密做 HTTP Basic 鉴权；
+	// 统一网关（Unix Socket）由 fnOS 完成登录校验，不走这里。
+	WebUser     string `json:"web_user"`
+	WebPass     string `json:"web_password"`
+	WebPassAuto bool   `json:"web_password_auto,omitempty"` // 密码是首次/重置时自动生成的随机值（尚未由用户设置）
+	Theme       string `json:"theme"`
 
 	// 归档：满足任一条件时把老日志搬进独立文件
 	ArchiveEnable    bool   `json:"archive_enable"`
@@ -109,6 +114,7 @@ func defaultCfg() Config {
 		ReverseDNS:    false,
 		AutoMerge:     true,
 		MergeWindowMin: 15,
+		WebUser:       "admin",
 		Theme:         "auto",
 		ArchiveDir:    "",
 		AIEnable:      boolPtr(true),
@@ -214,6 +220,57 @@ func newToken() string {
 	return hex.EncodeToString(b)
 }
 
+// applyDirectAuthBootstrap 读取安装/升级向导写入的一次性引导文件，
+// 把用户设置的直连账密写入配置（随后加密落盘），并删除引导文件。
+func applyDirectAuthBootstrap(cfg *Config) {
+	p := filepath.Join(etcDir, "direct_auth.bootstrap")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	_ = os.Remove(p)
+	var user, pass string
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimRight(line, "\r")
+		switch {
+		case strings.HasPrefix(line, "user="):
+			user = strings.TrimPrefix(line, "user=")
+		case strings.HasPrefix(line, "pass="):
+			pass = strings.TrimPrefix(line, "pass=")
+		}
+	}
+	if user != "" {
+		cfg.WebUser = normalizeWebUser(user)
+	}
+	if len(pass) >= 8 && len(pass) <= 128 {
+		cfg.WebPass = pass
+		cfg.WebPassAuto = false
+	}
+}
+
+// newWebPass 生成直连访问的随机默认密码（16 位十六进制，避免 Basic Auth 里出现需转义字符）。
+func newWebPass() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return "fnlogs-" + hex.EncodeToString([]byte(time.Now().Format("150405")))
+	}
+	return hex.EncodeToString(b)
+}
+
+// normalizeWebUser 规范化直连用户名：默认 admin；Basic Auth 用户名不能含冒号/空白/控制字符。
+func normalizeWebUser(u string) string {
+	u = strings.TrimSpace(u)
+	if u == "" || len(u) > 64 {
+		return "admin"
+	}
+	for _, r := range u {
+		if r == ':' || r < 0x20 || r == 0x7f || r == ' ' || r == '\t' {
+			return "admin"
+		}
+	}
+	return u
+}
+
 func resolvePaths() {
 	etcDir = os.Getenv("TRIM_PKGETC")
 	varDir = os.Getenv("TRIM_PKGVAR")
@@ -243,6 +300,14 @@ func loadCfg() {
 	}
 	// 密钥类字段在磁盘上是 enc:v1: 密文；兼容旧明文并在保存时自动加密
 	decryptCfgSecrets(&cfg)
+	// 安装/升级向导收集的直连账密（一次性引导文件）优先写入
+	applyDirectAuthBootstrap(&cfg)
+	cfg.WebUser = normalizeWebUser(cfg.WebUser)
+	// 直连端口默认必须登录：老配置没设过直连密码时生成随机密码，并标记为待用户设置
+	if cfg.WebPass == "" {
+		cfg.WebPass = newWebPass()
+		cfg.WebPassAuto = true
+	}
 	if cfg.ExtraPorts == nil {
 		cfg.ExtraPorts = []int{}
 	}
@@ -281,6 +346,11 @@ func getCfg() Config {
 
 func setCfg(c Config) error {
 	normalizePorts(&c)
+	c.WebUser = normalizeWebUser(c.WebUser)
+	if c.WebPass == "" {
+		c.WebPass = newWebPass()
+		c.WebPassAuto = true
+	}
 	if c.RetentionDays <= 0 {
 		c.RetentionDays = 30
 	}

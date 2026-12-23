@@ -403,12 +403,18 @@
         <div class="card">
           <div class="card-h"><h3>访问与通知</h3></div>
           <div class="form-rows">
-            <label class="fld"><span>直连访问密码（留空表示不修改）</span>
-              <div style="display:flex;gap:8px">
-                <input type="password" id="cfPass" style="flex:1" placeholder="仅在直连端口时生效；已设置时留空=不改">
-                <button class="btn ghost sm" id="cfPassClear" type="button">清除</button>
-              </div>
-            </label>
+            <div class="row2">
+              <label class="fld"><span>直连用户名（直连 8622 端口 HTTP Basic 登录用）</span>
+                <input type="text" id="cfUser" placeholder="admin" autocomplete="off" spellcheck="false">
+              </label>
+              <label class="fld"><span>直连访问密码（留空表示不修改）</span>
+                <div style="display:flex;gap:8px">
+                  <input type="password" id="cfPass" style="flex:1" placeholder="直连登录密码；留空=不改" autocomplete="new-password">
+                  <button class="btn ghost sm" id="cfPassClear" type="button">随机重置</button>
+                </div>
+              </label>
+            </div>
+            <p class="hint-tip" id="cfPassHint">直连端口（如 http://NAS:8622/app/fnlogs/）的管理、日志查询/导出接口必须用上面的用户名与密码登录（HTTP Basic）；通过飞牛桌面统一网关访问不需要。首次升级会自动生成随机密码，建议在此设置成自己的密码后再使用直连地址。</p>
             <label class="fld"><span>全局推送最小间隔（秒，1-600，默认 5）</span>
               <input type="number" id="cfPushInterval" min="1" max="600" placeholder="5">
               <span class="hint-tip">所有告警规则与推送通道共用这一频率上限，避免触发 PushPlus / 企业微信等平台的限流；调大后多条告警会依次排队发送。</span>
