@@ -324,6 +324,6 @@ syslog 报文里没有序列号，能用的身份线索只有「主机名 + 源 
   使用云端模型时日志样本会离开局域网，敏感环境请接本机模型。请求由服务端直接发出（不经过浏览器），
   单次超时默认 90 秒可在设置里调；分析失败只影响该段文字，不影响统计报告与告警本身。
 
-## 鸣谢
 
-- [yws112358/fnlogs](https://github.com/yws112358/fnlogs) 的作者（飞牛社区主页：<https://club.fnnas.com/home.php?mod=space&uid=117885>）：本项目的日志推送规则（关键词命中即推送、排除词、合并窗口、冷却、全局最小间隔）、PushPlus / Bark 通道、DHCP 报文转写与 CPU Top3 等实现参考了该分支。
+
+-  本项目的日志推送规则（关键词命中即推送、排除词、合并窗口、冷却、全局最小间隔）、PushPlus / Bark 通道、DHCP 报文转写与 CPU Top3 等实现参考了该分支[yws112358/fnlogs](https://github.com/yws112358/fnlogs)
