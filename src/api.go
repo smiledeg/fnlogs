@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -43,6 +44,13 @@ func fail(w http.ResponseWriter, code int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": msg})
 }
 
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
 func atoi64(s string) int64 {
 	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return v
@@ -55,6 +63,8 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/overview", a.handleOverview)
 	mux.HandleFunc("GET /api/logs", a.handleLogs)
 	mux.HandleFunc("GET /api/logs/since", a.handleSince)
+	mux.HandleFunc("GET /api/logs/context", a.handleLogsContext)
+	mux.HandleFunc("GET /api/logs/groups", a.handleLogsGroups)
 	mux.HandleFunc("GET /api/logs/export", a.handleExport)
 	mux.HandleFunc("GET /api/tail", a.handleTail)
 	mux.HandleFunc("GET /api/devices", a.handleDevices)
@@ -75,6 +85,9 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("POST /api/archive", a.handleArchiveAction)
 	mux.HandleFunc("GET /api/archive/file", a.handleArchiveDownload)
 	mux.HandleFunc("GET /api/archive/search", a.handleArchiveSearch)
+	mux.HandleFunc("GET /api/backup", a.handleBackupList)
+	mux.HandleFunc("POST /api/backup", a.handleBackupAction)
+	mux.HandleFunc("GET /api/backup/file", a.handleBackupDownload)
 	mux.HandleFunc("POST /api/ai/test", a.handleAITest)
 	mux.HandleFunc("POST /api/ai/models", a.handleAIModels)
 	mux.HandleFunc("GET /api/fnos-syslog", a.handleFnSyslogStatus)
@@ -241,7 +254,66 @@ func (a *App) handleOverview(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
+	// 合并各来源限速丢弃计数（「谁在刷屏」：高流量 + 被限速丢弃）
+	if a.ing != nil {
+		byKey := map[string]int{}
+		for i, sc := range o.TopSources {
+			k := sc.Host + "|" + sc.IP
+			byKey[k] = i
+		}
+		for _, st := range a.ing.SourceDrops() {
+			if st.Dropped == 0 {
+				continue
+			}
+			host, ip := st.Source, ""
+			if i := strings.IndexByte(st.Source, '|'); i >= 0 {
+				host, ip = st.Source[:i], st.Source[i+1:]
+			}
+			k := host + "|" + ip
+			if i, ok := byKey[k]; ok {
+				o.TopSources[i].Dropped = st.Dropped
+			} else {
+				o.TopSources = append(o.TopSources, SourceCount{Host: host, IP: ip, Dropped: st.Dropped})
+				byKey[k] = len(o.TopSources) - 1
+			}
+		}
+		sort.SliceStable(o.TopSources, func(i, j int) bool {
+			a1, a2 := o.TopSources[i], o.TopSources[j]
+			return a1.N+a1.Dropped > a2.N+a2.Dropped
+		})
+		if len(o.TopSources) > 10 {
+			o.TopSources = o.TopSources[:10]
+		}
+	}
 	writeJSON(w, o)
+}
+
+// handleLogsContext 返回某条日志前后 ±window 秒的上下文日志（检索体验）
+func (a *App) handleLogsContext(w http.ResponseWriter, r *http.Request) {
+	id := atoi64(r.URL.Query().Get("id"))
+	if id <= 0 {
+		fail(w, 400, "缺少日志 id")
+		return
+	}
+	win := atoiDef(r.URL.Query().Get("window"), 30)
+	logs, err := a.store.ContextAround(id, win)
+	if err != nil {
+		fail(w, 404, "日志不存在或已被清理")
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "id": id, "window": win, "logs": logs})
+}
+
+// handleLogsGroups 按当前筛选条件返回 app / facility 分组计数（检索体验）
+func (a *App) handleLogsGroups(w http.ResponseWriter, r *http.Request) {
+	f := parseFilter(r)
+	f.Limit = 0
+	g, err := a.store.GroupCounts(f)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, g)
 }
 
 func (a *App) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -365,7 +437,13 @@ func sanitizeASCII(s string) string {
 }
 
 // writeBody 把匹配的日志流式写成 csv / txt / json，不设条数上限
-func (a *App) writeBody(out io.Writer, format string, f Filter, re *regexp.Regexp) (int64, error) {
+func (a *App) writeBody(out io.Writer, format string, f Filter, re *regexp.Regexp, red *exportRedactor) (int64, error) {
+	prep := func(e Entry) Entry {
+		if red != nil {
+			return red.entry(e)
+		}
+		return e
+	}
 	switch format {
 	case "json":
 		if _, err := io.WriteString(out, "["); err != nil {
@@ -374,6 +452,7 @@ func (a *App) writeBody(out io.Writer, format string, f Filter, re *regexp.Regex
 		first := true
 		var n int64
 		err := a.store.StreamRows(f, re, func(e Entry) error {
+			e = prep(e)
 			if !first {
 				if _, err := io.WriteString(out, ","); err != nil {
 					return err
@@ -403,6 +482,7 @@ func (a *App) writeBody(out io.Writer, format string, f Filter, re *regexp.Regex
 		bw := bufio.NewWriterSize(out, 128*1024)
 		var n int64
 		err := a.store.StreamRows(f, re, func(e Entry) error {
+			e = prep(e)
 			n++
 			_, err := fmt.Fprintf(bw, "%s %s %s: %s\n",
 				e.TS.Format("2006-01-02 15:04:05.000"), e.Host, e.App, e.Msg)
@@ -421,6 +501,7 @@ func (a *App) writeBody(out io.Writer, format string, f Filter, re *regexp.Regex
 		_ = cw.Write([]string{"时间", "设备", "IP", "程序", "级别", "设施", "通道", "内容"})
 		var n int64
 		err := a.store.StreamRows(f, re, func(e Entry) error {
+			e = prep(e)
 			n++
 			return cw.Write([]string{
 				e.TS.Format("2006-01-02 15:04:05.000"),
@@ -446,6 +527,22 @@ func (a *App) handleExport(w http.ResponseWriter, r *http.Request) {
 		format, ext = "csv", "csv"
 	}
 	f := parseFilter(r)
+	redactLevel := atoiDef(q.Get("redact"), 0)
+	if redactLevel < 0 {
+		redactLevel = 0
+	}
+	if redactLevel > redactMaxLevel {
+		redactLevel = redactMaxLevel
+	}
+	var redactor *exportRedactor
+	if redactLevel > 0 {
+		redactor = newExportRedactor(redactLevel, getCfg().RedactRules)
+		if hosts, err := a.store.KnownHosts(); err == nil {
+			for _, d := range hosts {
+				redactor.register(d.Host, d.IP)
+			}
+		}
+	}
 
 	var re *regexp.Regexp
 	if f.Regex && f.Q != "" {
@@ -479,7 +576,7 @@ func (a *App) handleExport(w http.ResponseWriter, r *http.Request) {
 		split = len(f.Devs) == 0 && a.store.CountDevices(f) >= 2
 	}
 	if split {
-		a.exportZip(w, r, f, format, ext, from, to, re)
+		a.exportZip(w, r, f, format, ext, from, to, re, redactor)
 		return
 	}
 
@@ -492,15 +589,19 @@ func (a *App) handleExport(w http.ResponseWriter, r *http.Request) {
 			slug = slug + "-" + f.Devs[0].IP
 		}
 	}
+	if redactLevel > 0 {
+		label += "-已脱敏"
+		slug += "-redacted"
+	}
 	name, ascii := buildName(label, slug, from, to, ext)
 	setDownloadHeader2(w, name, ascii, format)
-	if _, err := a.writeBody(w, format, f, re); err != nil {
+	if _, err := a.writeBody(w, format, f, re, redactor); err != nil {
 		log.Printf("导出中断: %v", err)
 	}
 }
 
 // exportZip 按设备拆成多个文件打进一个 zip
-func (a *App) exportZip(w http.ResponseWriter, r *http.Request, f Filter, format, ext string, from, to int64, re *regexp.Regexp) {
+func (a *App) exportZip(w http.ResponseWriter, r *http.Request, f Filter, format, ext string, from, to int64, re *regexp.Regexp, redactor *exportRedactor) {
 	devs, err := a.store.Devices()
 	if err != nil {
 		fail(w, 500, err.Error())
@@ -525,7 +626,23 @@ func (a *App) exportZip(w http.ResponseWriter, r *http.Request, f Filter, format
 	}
 
 	names := uniqueNames(devs)
-	zipName, zipAscii := buildName("全部设备", "all-devices", from, to, "zip")
+	// 强脱敏（>=3）：ZIP 内文件名也用设备别名，避免真实主机名从文件名泄露
+	if redactor != nil && redactor.level >= 3 {
+		for i := range devs {
+			a := redactor.register(devs[i].Host, devs[i].IP)
+			if a != "" {
+				names[i] = strings.Trim(a, "[]")
+			} else {
+				names[i] = "设备"
+			}
+		}
+	}
+	zipLabel, zipSlug := "全部设备", "all-devices"
+	if redactor != nil {
+		zipLabel += "-已脱敏"
+		zipSlug += "-redacted"
+	}
+	zipName, zipAscii := buildName(zipLabel, zipSlug, from, to, "zip")
 	setDownloadHeader2(w, zipName, zipAscii, "zip")
 
 	zw := zip.NewWriter(w)
@@ -548,18 +665,32 @@ func (a *App) exportZip(w http.ResponseWriter, r *http.Request, f Filter, format
 		if err != nil {
 			continue
 		}
-		cnt, err := a.writeBody(entry, format, ff, re)
+		cnt, err := a.writeBody(entry, format, ff, re, redactor)
 		if err != nil {
 			log.Printf("导出 %s 中断: %v", names[i], err)
 		}
+		mHost, mIP := d.Host, d.IP
+		mMAC := d.MAC
+		if redactor != nil && redactor.level >= 3 {
+			// 强制注册一次，保证清单里的别名与日志文件里的别名一致
+			mHost = redactor.register(d.Host, d.IP)
+			if mHost == "" {
+				mHost = redactMask
+			}
+			mIP = redactMask
+			if mMAC != "" {
+				mMAC = redactMask
+			}
+		}
 		manifest = append(manifest, manifestRow{
 			name: names[i] + "_" + exportStamp(mn) + "_" + exportStamp(mx) + "." + ext,
-			host: d.Host, ip: d.IP, mac: d.MAC, from: mn, to: mx, n: cnt,
+			host: mHost, ip: mIP, mac: mMAC, from: mn, to: mx, n: cnt,
 		})
 	}
 
 	if mf, err := zw.Create("_清单.csv"); err == nil {
-		_ = mf.(io.Writer)
+		// 写入 UTF-8 BOM：否则 WPS/Excel 打开清单会把中文表头与文件名识别成乱码
+		_, _ = mf.Write([]byte{0xEF, 0xBB, 0xBF})
 		mw := csv.NewWriter(mf)
 		_ = mw.Write([]string{"文件名", "设备", "IP", "MAC", "起", "止", "本次导出条数"})
 		var total int64
@@ -705,8 +836,9 @@ func (a *App) handleDeviceUpdate(w http.ResponseWriter, r *http.Request) {
 		IP    string  `json:"ip"`
 		Alias string  `json:"alias"`
 		Note  string  `json:"note"`
-		Icon  *string `json:"icon"` // nil = 不修改图标；'' = 恢复自动；builtin:<id> 或 data:image/...
-		Muted bool    `json:"muted"`
+		Icon       *string `json:"icon"`        // nil = 不修改图标；'' = 恢复自动；builtin:<id> 或 data:image/...
+		Muted      bool    `json:"muted"`
+		SilenceMin *int    `json:"silence_min"` // nil = 不修改；0=用全局；>0=自定义分钟；<0=不告警
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		fail(w, 400, "参数错误")
@@ -729,7 +861,7 @@ func (a *App) handleDeviceUpdate(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "图标格式不支持（可选内置图标或 ≤ 200KB 的 PNG/JPG/WebP 图片）")
 		return
 	}
-	n, err := a.store.UpdateDevice(host, ip, body.Alias, body.Note, body.Icon, body.Muted)
+	n, err := a.store.UpdateDevice(host, ip, body.Alias, body.Note, body.Icon, body.Muted, body.SilenceMin)
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
@@ -936,6 +1068,82 @@ func (a *App) handleArchiveDownload(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, full)
 }
 
+// ---------- 整库备份 ----------
+
+func (a *App) handleBackupList(w http.ResponseWriter, r *http.Request) {
+	cfg := getCfg()
+	files, err := ListBackups(cfg)
+	if err != nil {
+		fail(w, 500, "读取备份目录失败："+err.Error())
+		return
+	}
+	dir := BackupDir(cfg)
+	writeJSON(w, map[string]any{
+		"dir":          dir,
+		"enabled":      cfg.BackupEnable,
+		"hour":         clampBackupHour(cfg.BackupHour),
+		"keep":         clampBackupKeep(cfg.BackupKeep),
+		"files":        files,
+		"running":      backingUp.Load(),
+		"db_size_mb":   dbSizeMB(dbPath()),
+		"disk_free_mb": float64(diskFreeForPath(dir)) / 1048576,
+		"last_ts":      a.store.metaInt("backup_last_ts"),
+		"last_file":    a.store.metaStr("backup_last_file"),
+		"last_error":   a.store.metaStr("backup_last_error"),
+		"integrity": map[string]any{
+			"ts":     a.store.metaInt("integrity_last_ts"),
+			"result": a.store.metaStr("integrity_result"),
+		},
+	})
+}
+
+func (a *App) handleBackupAction(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action string `json:"action"`
+		Name   string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		fail(w, 400, "参数错误："+err.Error())
+		return
+	}
+	cfg := getCfg()
+	switch body.Action {
+	case "run":
+		res, err := a.store.BackupNow(cfg, "手动备份")
+		if err != nil {
+			if err == errBackupBusy {
+				fail(w, 409, "正在备份中，请等上一次完成")
+				return
+			}
+			fail(w, 500, "备份失败："+err.Error())
+			return
+		}
+		writeJSON(w, map[string]any{"ok": res.OK, "result": res})
+	case "delete":
+		if err := DeleteBackup(cfg, body.Name); err != nil {
+			fail(w, 400, "删除失败："+err.Error())
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	default:
+		fail(w, 400, "未知操作")
+	}
+}
+
+func (a *App) handleBackupDownload(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("name")
+	if !validBackupName(name) {
+		fail(w, 400, "文件名不合法")
+		return
+	}
+	full := filepath.Join(BackupDir(getCfg()), name)
+	if _, err := os.Stat(full); err != nil {
+		fail(w, 404, "文件不存在")
+		return
+	}
+	w.Header().Set("Content-Disposition", "attachment; filename="+name)
+	http.ServeFile(w, r, full)
+}
 
 // handleAITest 测试 AI 模型连通性：请求体里的 base_url / model / api_key 可覆盖已保存配置
 func (a *App) handleAITest(w http.ResponseWriter, r *http.Request) {
@@ -1395,6 +1603,11 @@ func (a *App) handleConfigSave(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 	st, _ := a.store.Stats()
+	cfg := getCfg()
+	drops := a.ing.SourceDrops()
+	if len(drops) > 10 {
+		drops = drops[:10]
+	}
 	writeJSON(w, map[string]any{
 		"version":   appVersion,
 		"status":    a.ing.Status(),
@@ -1403,10 +1616,17 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"uptime_s":  int64(time.Since(startedAt).Seconds()),
 		"db_path":   dbPath(),
 		"sys_arch":  archName(),
-		"direct_auth_auto": getCfg().WebPassAuto,
-		"web_direct": webDirectOn(getCfg()),
-		"ai_ready":   aiOn(getCfg()) && aiConfigured(getCfg()),
-		"ai_model":   getCfg().AIModel,
+		"direct_auth_auto": cfg.WebPassAuto,
+		"web_direct": webDirectOn(cfg),
+		"ai_ready":   aiOn(cfg) && aiConfigured(cfg),
+		"ai_model":   cfg.AIModel,
+		"ip_blocked": a.ing.Blocked(),
+		"disk_free_mb":  DiskFreeMB(),
+		"disk_warn_mb":  cfg.DiskWarnMB,
+		"source_rate_limit": cfg.SourceRateLimit,
+		"source_drops": drops,
+		"max_db_mb": cfg.MaxDBMB,
+		"retention_days": cfg.RetentionDays,
 	})
 }
 

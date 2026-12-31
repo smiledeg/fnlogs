@@ -1045,3 +1045,77 @@ button.device-icon:hover { box-shadow: 0 0 0 2px color-mix(in srgb, var(--dev-c,
 .trend-tip .tip-row.err b { color: var(--accent-2); }
 .trend-tip em { margin-left: 2px; padding-left: 7px; border-left: 1px solid var(--line); }
 .trend-legend { flex-wrap: wrap; row-gap: 4px; }
+
+/* 设置页卡片头在窄屏下换行：标题不竖排，副标题占下一行 */
+@media (max-width: 820px) {
+  .settings-grid .card-head { flex-wrap: wrap; row-gap: 3px; }
+  .settings-grid .card-head h3 { white-space: nowrap; }
+  .settings-grid .card-head > .sub { flex: 1 1 100%; margin-left: 0 !important; order: 5; }
+}
+
+/* ---------- 1.7.9：磁盘/刷屏/检索体验/规则增强 ---------- */
+.warn-banner {
+  display: flex; align-items: center; gap: 10px; margin-bottom: 12px;
+  padding: 10px 14px; border: 1px solid rgba(245, 184, 74, .42); border-radius: 12px;
+  background: rgba(245, 184, 74, .12); color: #ffd68a; font-size: 12px; line-height: 1.5;
+}
+.warn-banner svg { width: 16px; height: 16px; flex: none; }
+.search-meta .select.sm { height: 26px; padding: 0 8px; font-size: 11px; width: auto; }
+.log-ctx { margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 8px; max-height: 280px; overflow: auto; }
+.log-ctx-row {
+  display: grid; grid-template-columns: 116px 120px 56px minmax(0, 1fr); gap: 8px;
+  align-items: center; padding: 5px 6px; border-radius: 7px; font-size: 11px; color: var(--txt-2);
+}
+.log-ctx-row.cur { background: var(--accent-soft); color: var(--txt); }
+.log-ctx-row > span { min-width: 0; }
+.overview-bottom { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 1fr); }
+@media (max-width: 1100px) { .overview-bottom { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+.rank-row .drop-tag { color: var(--danger); font-size: 10px; margin-left: 4px; white-space: nowrap; }
+.grp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.grp-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  padding: 6px 2px; border-bottom: 1px dashed var(--line); font-size: 12px; color: var(--txt-2);
+}
+.grp-row b { color: var(--txt); flex: none; }
+@media (max-width: 820px) { .grp-grid { grid-template-columns: 1fr; } }
+
+/* ---------- 设置页顶部分区菜单（sticky，随滚动高亮当前分区） ---------- */
+.view[data-view="settings"] { padding-top: 0; }
+.settings-nav {
+  position: sticky; top: 0; z-index: 30;
+  margin: 0 -22px 14px; padding: 9px 22px;
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  backdrop-filter: blur(14px); border-bottom: 1px solid var(--line);
+}
+.settings-nav-inner { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+.settings-nav-inner::-webkit-scrollbar { display: none; }
+.settings-tab {
+  flex: none; border: 1px solid transparent; background: transparent; color: var(--dim);
+  font: inherit; font-size: 11.5px; padding: 5px 11px; border-radius: 999px; cursor: pointer;
+  transition: color .15s, background .15s, border-color .15s;
+  white-space: nowrap;
+}
+.settings-tab:hover { color: var(--txt); background: var(--card-2); }
+.settings-tab.on { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, transparent); font-weight: 650; }
+.settings-grid .card[data-sec] { scroll-margin-top: 58px; }
+@media (max-width: 820px) {
+  .view[data-view="settings"] { padding-top: 0; padding-left: 12px; padding-right: 12px; }
+  .settings-nav { margin: 0 -12px 12px; padding: 8px 12px; }
+  .settings-tab { font-size: 11px; padding: 5px 9px; }
+}
+
+/* 设置页改为「一个功能一个页面」：只显示当前分区卡片 */
+.view[data-view="settings"] .settings-grid { grid-template-columns: minmax(0, 1fr); }
+.view[data-view="settings"] .settings-grid > .card { display: none; }
+.view[data-view="settings"] .settings-grid > .card.sec-active { display: block; animation: riseIn .24s cubic-bezier(.2,.7,.2,1) both; }
+
+/* ---------- 侧栏「赞赏」与赞赏码弹窗 ---------- */
+button.reward-link { background: none; border: 0; font: inherit; cursor: pointer; line-height: inherit; }
+.reward-modal { width: min(380px, 100%); text-align: left; }
+.reward-box { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 14px 0 6px; }
+.reward-img {
+  width: min(248px, 68vw); height: auto; display: block; border-radius: 16px;
+  background: #fff; padding: 6px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .28), 0 0 0 1px rgba(0, 0, 0, .06);
+}
+.reward-tip { font-size: 11px; color: var(--dim-2); }

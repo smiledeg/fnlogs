@@ -4,14 +4,16 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
 
-const appVersion = "1.7.8"
+const appVersion = "1.7.9"
 
 // Config 持久化在 TRIM_PKGETC/config.json，修改后立即生效（监听端口会热重建）。
 type Config struct {
@@ -23,6 +25,9 @@ type Config struct {
 	HTTPIngest  bool  `json:"http_ingest"`
 	IngestToken string `json:"ingest_token"`
 	AnonIngest  bool  `json:"anon_ingest"`
+	// 采集来源 IP 白名单（留空不限制）：支持单个 IP 或 CIDR（如 192.168.8.0/24），
+	// 同时作用于 HTTP 写入与 syslog UDP/TCP；不在名单内的来源直接拒绝/丢弃。
+	IngestAllowIPs []string `json:"ingest_allow_ips"`
 
 	// 文件采集（外部设备导出的日志文件 / 共享目录）
 	TailPaths     []string `json:"tail_paths"`
@@ -58,6 +63,43 @@ type Config struct {
 	ArchiveAfterMB   int    `json:"archive_after_mb"`
 	ArchiveAfterDays int    `json:"archive_after_days"`
 	ArchiveDir       string `json:"archive_dir"`
+
+	// 整库备份：每天定时用 VACUUM INTO 生成一份完整 SQLite 快照，保留最近 N 份
+	BackupEnable bool   `json:"backup_enable"`
+	BackupHour   int    `json:"backup_hour"`
+	BackupKeep   int    `json:"backup_keep"`
+	BackupDir    string `json:"backup_dir"`
+
+	// 定时压缩数据库：每天指定时间执行一次 SQLite VACUUM，回收删除后的空洞
+	VacuumEnable bool `json:"vacuum_enable"`
+	VacuumHour   int  `json:"vacuum_hour"`
+
+	// 入库前脱敏规则（每行一个正则，命中内容替换为 [已脱敏]；同时作用于 msg 与 raw）
+	RedactRules []string `json:"redact_rules"`
+
+	// 按来源限速（每秒每来源最多入库条数；0=不限）
+	SourceRateLimit int `json:"source_rate_limit"`
+
+	// 磁盘空间保护：数据盘可用空间低于该值（MB）时告警并自动清理最旧日志；0=关闭
+	DiskWarnMB int `json:"disk_warn_mb"`
+
+	// 告警维护窗口 / 临时静音
+	MaintEnable    bool   `json:"maint_enable"`
+	MaintStart     string `json:"maint_start"` // HH:MM
+	MaintEnd       string `json:"maint_end"`   // HH:MM
+	AlertMuteUntil int64  `json:"alert_mute_until"` // 临时静音到该时间戳（毫秒，0=无）
+
+	// 设备沉默告警（分钟，0=关闭）：设备超过该时间未上报触发一次，恢复后再发一次
+	SilenceMinutes int    `json:"silence_minutes"`
+	SilenceChannel string `json:"silence_channel"`
+	SilenceTarget  string `json:"silence_target"`
+
+	// 历史数据保留（0=不限）
+	AlertKeepDays   int `json:"alert_keep_days"`
+	ReportKeepDays  int `json:"report_keep_days"`
+	AIUsageKeepDays int `json:"ai_usage_keep_days"`
+	// 僵尸设备清理（天，0=关闭）：超期未上报的设备移入归档表并保留别名/备注/图标，再次上报时恢复
+	ZombieKeepDays int `json:"zombie_keep_days"`
 
 	// AI 总开关：关闭后不发起任何模型请求（测试连接 / 获取模型 / 告警分析 / 报告分析全部停用）
 	AIEnable *bool `json:"ai_enable,omitempty"` // nil=未配置（按开启处理）
@@ -122,6 +164,18 @@ func defaultCfg() Config {
 		WebDirectEnable: boolPtr(true),
 		Theme:          "auto",
 		ArchiveDir:    "",
+		BackupEnable:  true,
+		BackupHour:    3,
+		BackupKeep:    3,
+		VacuumHour:    4,
+		RedactRules:        []string{},
+		DiskWarnMB:         500,
+		MaintStart:         "00:00",
+		MaintEnd:           "06:00",
+		SilenceChannel:     "webhook",
+		AlertKeepDays:      90,
+		ReportKeepDays:     180,
+		AIUsageKeepDays:    365,
 		AIEnable:      boolPtr(true),
 		AITimeoutSec:   90,
 		ReportHour:     8,
@@ -228,6 +282,69 @@ func newToken() string {
 		return "fnlogs"
 	}
 	return hex.EncodeToString(b)
+}
+
+// normalizeHHMM 规范化 HH:MM（非法值回退到 def）。
+func normalizeHHMM(s, def string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return def
+	}
+	var h, m int
+	if n, err := fmt.Sscanf(s, "%d:%d", &h, &m); err != nil || n != 2 || h < 0 || h > 23 || m < 0 || m > 59 {
+		return def
+	}
+	return fmt.Sprintf("%02d:%02d", h, m)
+}
+
+// normalizeRegexList 丢弃空行与无法编译的正则。
+func normalizeRegexList(list []string) []string {
+	out := make([]string, 0, len(list))
+	seen := map[string]bool{}
+	for _, raw := range list {
+		p := strings.TrimSpace(raw)
+		if p == "" || seen[p] {
+			continue
+		}
+		if _, err := regexp.Compile(p); err != nil {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+func clampInt(v, lo, hi, def int) int {
+	if v < lo || v > hi {
+		return def
+	}
+	return v
+}
+
+// normalizeExtendedCfg 规范化第二批/第三批新增配置（loadCfg 与 setCfg 共用）。
+func normalizeExtendedCfg(c *Config) {
+	if c.RedactRules == nil {
+		c.RedactRules = []string{}
+	}
+	c.RedactRules = normalizeRegexList(c.RedactRules)
+	c.SourceRateLimit = clampInt(c.SourceRateLimit, 0, 1000000, 0)
+	c.DiskWarnMB = clampInt(c.DiskWarnMB, 0, 10000000, 500)
+	c.MaintStart = normalizeHHMM(c.MaintStart, "00:00")
+	c.MaintEnd = normalizeHHMM(c.MaintEnd, "06:00")
+	if c.AlertMuteUntil < 0 {
+		c.AlertMuteUntil = 0
+	}
+	c.SilenceMinutes = clampInt(c.SilenceMinutes, 0, 10080, 0)
+	c.SilenceChannel = strings.TrimSpace(c.SilenceChannel)
+	if c.SilenceChannel == "" {
+		c.SilenceChannel = "webhook"
+	}
+	c.SilenceTarget = strings.TrimSpace(c.SilenceTarget)
+	c.AlertKeepDays = clampInt(c.AlertKeepDays, 0, 3650, 90)
+	c.ReportKeepDays = clampInt(c.ReportKeepDays, 0, 3650, 180)
+	c.AIUsageKeepDays = clampInt(c.AIUsageKeepDays, 0, 3650, 365)
+	c.ZombieKeepDays = clampInt(c.ZombieKeepDays, 0, 3650, 0)
 }
 
 // applyDirectAuthBootstrap 读取安装/升级向导写入的一次性引导文件，
@@ -345,6 +462,14 @@ func loadCfg() {
 		cfg.ReportHour = 8
 	}
 	cfg.PushMinIntervalSec = clampPushInterval(cfg.PushMinIntervalSec)
+	if cfg.IngestAllowIPs == nil {
+		cfg.IngestAllowIPs = []string{}
+	}
+	cfg.IngestAllowIPs = normalizeIPList(cfg.IngestAllowIPs)
+	cfg.BackupHour = clampBackupHour(cfg.BackupHour)
+	cfg.BackupKeep = clampBackupKeep(cfg.BackupKeep)
+	cfg.VacuumHour = clampInt(cfg.VacuumHour, 0, 23, 4)
+	normalizeExtendedCfg(&cfg)
 	cfgMu.Lock()
 	curCfg = cfg
 	cfgMu.Unlock()
@@ -383,6 +508,15 @@ func setCfg(c Config) error {
 		c.ReportHour = 8
 	}
 	c.PushMinIntervalSec = clampPushInterval(c.PushMinIntervalSec)
+	if c.IngestAllowIPs == nil {
+		c.IngestAllowIPs = []string{}
+	}
+	c.IngestAllowIPs = normalizeIPList(c.IngestAllowIPs)
+	c.BackupHour = clampBackupHour(c.BackupHour)
+	c.BackupKeep = clampBackupKeep(c.BackupKeep)
+	c.BackupDir = strings.TrimSpace(c.BackupDir)
+	c.VacuumHour = clampInt(c.VacuumHour, 0, 23, 4)
+	normalizeExtendedCfg(&c)
 	// 去重、去非法端口
 	seen := map[int]bool{c.SyslogPort: true}
 	ports := make([]int, 0, len(c.ExtraPorts))

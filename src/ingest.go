@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,32 +28,154 @@ type Ingestor struct {
 	hub   *Hub
 	dns   *dnsCache
 
-	mu      sync.Mutex
-	closers []io.Closer
-	status  map[string]string
+	mu       sync.Mutex
+	closers  []io.Closer
+	status   map[string]string
 	stopTail chan struct{}
 	tailWG   sync.WaitGroup
+
+	// 采集 goroutine 管理：优雅关机时先关监听、关掉活动 TCP 连接，再等所有 goroutine 退出
+	wg     sync.WaitGroup
+	connMu sync.Mutex
+	conns  map[net.Conn]struct{}
+	// TCP 并发连接上限：防止只连不发占满 goroutine 与 64KB 读缓冲
+	tcpSem chan struct{}
+	// 被来源白名单/连接上限拒绝的报文计数
+	blocked atomic.Int64
+
+	// 按来源（host+ip）令牌桶限速 + 各来源丢弃计数
+	rateMu      sync.Mutex
+	rateBuckets map[string]*sourceBucket
 }
 
-func NewIngestor(s *Store, h *Hub) *Ingestor {
-	return &Ingestor{store: s, hub: h, dns: newDNSCache(), status: map[string]string{}}
+type sourceBucket struct {
+	tokens  float64
+	last    time.Time
+	total   int64
+	dropped int64
 }
+
+// SourceStat 单个来源的限速统计（供 /api/status、概览「谁在刷屏」展示）
+type SourceStat struct {
+	Source  string `json:"source"`
+	Total   int64  `json:"total"`
+	Dropped int64  `json:"dropped"`
+}
+
+func (in *Ingestor) allowSource(key string, limit int) bool {
+	if limit <= 0 {
+		return true
+	}
+	now := time.Now()
+	in.rateMu.Lock()
+	defer in.rateMu.Unlock()
+	if in.rateBuckets == nil {
+		in.rateBuckets = map[string]*sourceBucket{}
+	}
+	b := in.rateBuckets[key]
+	if b == nil {
+		if len(in.rateBuckets) >= 2048 {
+			for k, v := range in.rateBuckets {
+				if now.Sub(v.last) > 10*time.Minute {
+					delete(in.rateBuckets, k)
+				}
+			}
+			if len(in.rateBuckets) >= 4096 {
+				in.rateBuckets = map[string]*sourceBucket{}
+			}
+		}
+		b = &sourceBucket{tokens: float64(limit), last: now}
+		in.rateBuckets[key] = b
+	}
+	if dt := now.Sub(b.last).Seconds(); dt > 0 {
+		b.tokens = math.Min(float64(limit), b.tokens+dt*float64(limit))
+		b.last = now
+	}
+	if b.tokens >= 1 {
+		b.tokens--
+		b.total++
+		return true
+	}
+	b.dropped++
+	in.blocked.Add(1)
+	return false
+}
+
+// SourceDrops 返回各来源限速统计（按丢弃数降序）。
+func (in *Ingestor) SourceDrops() []SourceStat {
+	in.rateMu.Lock()
+	defer in.rateMu.Unlock()
+	out := make([]SourceStat, 0, len(in.rateBuckets))
+	for k, b := range in.rateBuckets {
+		if b.dropped == 0 && b.total == 0 {
+			continue
+		}
+		out = append(out, SourceStat{Source: k, Total: b.total, Dropped: b.dropped})
+	}
+	sortStats(out)
+	return out
+}
+
+func sortStats(out []SourceStat) {
+	// 简单插入排序即可（来源数量很小）
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && (out[j].Dropped > out[j-1].Dropped || (out[j].Dropped == out[j-1].Dropped && out[j].Total > out[j-1].Total)); j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+}
+
+// TCP 连接空闲超时与并发上限
+const (
+	tcpIdleTimeout = 5 * time.Minute
+	maxTCPConns    = 256
+)
+
+func NewIngestor(s *Store, h *Hub) *Ingestor {
+	return &Ingestor{
+		store: s, hub: h, dns: newDNSCache(), status: map[string]string{},
+		conns: map[net.Conn]struct{}{}, tcpSem: make(chan struct{}, maxTCPConns),
+		rateBuckets: map[string]*sourceBucket{},
+	}
+}
+
+// stopAllLocked 停掉当前全部监听与采集 goroutine（调用方需持有 in.mu）。
+func (in *Ingestor) stopAllLocked() {
+	for _, c := range in.closers {
+		_ = c.Close()
+	}
+	in.closers = nil
+	// 关掉活动中的 TCP 连接，让阻塞在读上的 handleTCPConn 尽快返回
+	in.connMu.Lock()
+	for c := range in.conns {
+		_ = c.Close()
+	}
+	in.connMu.Unlock()
+	if in.stopTail != nil {
+		close(in.stopTail)
+		in.stopTail = nil
+	}
+	in.wg.Wait()
+	in.tailWG.Wait()
+}
+
+// Close 停止全部采集监听并等待 goroutine 退出（关机顺序：先停采集，再关数据库）。
+func (in *Ingestor) Close() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.stopAllLocked()
+}
+
+// Blocked 返回被来源白名单或 TCP 连接上限拒绝的次数。
+func (in *Ingestor) Blocked() int64 { return in.blocked.Load() }
 
 // Apply 按配置重建所有监听。
 func (in *Ingestor) Apply(cfg Config) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 
-	for _, c := range in.closers {
-		_ = c.Close()
-	}
-	in.closers = nil
+	in.stopAllLocked()
 	in.status = map[string]string{}
-	if in.stopTail != nil {
-		close(in.stopTail)
-		in.tailWG.Wait()
-		in.stopTail = nil
-	}
 
 	ports := []int{}
 	if cfg.SyslogPort > 0 {
@@ -113,7 +238,9 @@ func (in *Ingestor) startUDP(port int, ipv6 bool) {
 	in.closers = append(in.closers, conn)
 	in.status[fmt.Sprintf("udp/%d", port)] = "监听中"
 
+	in.wg.Add(1)
 	go func() {
+		defer in.wg.Done()
 		buf := make([]byte, 65535)
 		for {
 			n, raddr, err := conn.ReadFrom(buf)
@@ -136,15 +263,62 @@ func (in *Ingestor) startTCP(port int, ipv6 bool) {
 	in.closers = append(in.closers, ln)
 	in.status[fmt.Sprintf("tcp/%d", port)] = "监听中"
 
+	in.wg.Add(1)
 	go func() {
+		defer in.wg.Done()
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go in.handleTCPConn(c)
+			// 来源 IP 白名单：不在名单内的连接直接拒绝
+			if ip := remoteAddrIP(c.RemoteAddr()); ip != "" && !ipAllowed(ip, getCfg().IngestAllowIPs) {
+				_ = c.Close()
+				in.blocked.Add(1)
+				continue
+			}
+			// 并发连接上限：满了直接关掉新连接，避免 goroutine/缓冲被耗尽
+			select {
+			case in.tcpSem <- struct{}{}:
+			default:
+				_ = c.Close()
+				in.blocked.Add(1)
+				continue
+			}
+			in.wg.Add(1)
+			go func(c net.Conn) {
+				defer in.wg.Done()
+				defer func() { <-in.tcpSem }()
+				in.handleTCPConn(c)
+			}(c)
 		}
 	}()
+}
+
+// remoteAddrIP 取远端地址里的 IP（UDP/TCP 均适用）；解析失败返回空串。
+func remoteAddrIP(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		if a != nil && a.IP != nil {
+			return a.IP.String()
+		}
+	case *net.TCPAddr:
+		if a != nil && a.IP != nil {
+			return a.IP.String()
+		}
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return ""
+	}
+	host = strings.Trim(host, "[]")
+	if net.ParseIP(host) == nil {
+		return ""
+	}
+	return host
 }
 
 func (in *Ingestor) handlePacket(b []byte, raddr net.Addr, proto string) {
@@ -154,6 +328,11 @@ func (in *Ingestor) handlePacket(b []byte, raddr net.Addr, proto string) {
 		if ap, ok := raddr.(*net.UDPAddr); ok && ap != nil {
 			ip = ap.IP.String()
 		}
+	}
+	// 来源 IP 白名单：UDP 无法“拒绝连接”，直接丢弃不在名单内的报文
+	if ip != "" && !ipAllowed(ip, getCfg().IngestAllowIPs) {
+		in.blocked.Add(1)
+		return
 	}
 	// 一个 UDP 包可能塞了多条（换行分隔），逐行拆开
 	for _, line := range bytes.Split(b, []byte("\n")) {
@@ -170,9 +349,13 @@ func (in *Ingestor) emit(e Entry, ip, proto string) {
 		e.IP = ip
 	}
 	e.Proto = proto
+	now := time.Now()
 	if e.TS.IsZero() {
-		e.TS = time.Now()
+		e.TS = now
 	}
+	// 设备时钟明显超前（> 5 分钟）时把时间夹到接收时间，避免 retention 删不掉、
+	// 小时桶落到未来导致趋势图/告警统计错位；原时间戳保留在 Raw 里。
+	clampFutureTS(&e, now)
 	e.TSMs = e.TS.UnixMilli()
 	if e.Host == "" {
 		e.Host = ip
@@ -186,22 +369,86 @@ func (in *Ingestor) emit(e Entry, ip, proto string) {
 			e.Host = name
 		}
 	}
+	// 入库前脱敏（实时页/告警/落库都使用脱敏后的内容）
+	if len(cfg.RedactRules) > 0 {
+		redactEntry(&e, cfg)
+	}
+	// 按来源限速：同一台设备每秒超过 source_rate_limit 条的部分直接丢弃并计数
+	if cfg.SourceRateLimit > 0 {
+		srcKey := e.Host
+		if srcKey == "" {
+			srcKey = e.IP
+		}
+		if e.IP != "" && e.IP != srcKey {
+			srcKey += "|" + e.IP
+		}
+		if !in.allowSource(srcKey, cfg.SourceRateLimit) {
+			return
+		}
+	}
 	in.store.Add(e)
 	in.hub.Publish(e)
 }
 
+// idleTimeoutConn 在每次读之前刷新读超时：空闲超过 timeout 的连接自动断开，
+// 防止只连不发（slowloris 式）的连接长期占用 goroutine 与 64KB 缓冲。
+type idleTimeoutConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *idleTimeoutConn) Read(p []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Read(p)
+}
+
 func (in *Ingestor) handleTCPConn(c net.Conn) {
-	defer c.Close()
+	in.connMu.Lock()
+	in.conns[c] = struct{}{}
+	in.connMu.Unlock()
+	defer func() {
+		in.connMu.Lock()
+		delete(in.conns, c)
+		in.connMu.Unlock()
+		_ = c.Close()
+	}()
 	ip := ""
 	if ap, ok := c.RemoteAddr().(*net.TCPAddr); ok && ap != nil {
 		ip = ap.IP.String()
 	}
-	r := bufio.NewReaderSize(c, 64*1024)
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(60 * time.Second)
+	}
+	dc := &idleTimeoutConn{Conn: c, timeout: tcpIdleTimeout}
+	r := bufio.NewReaderSize(dc, 64*1024)
 	emit := func(b []byte) {
 		in.emit(ParseSyslog(b, time.Now()), ip, "tcp")
 	}
 	_ = readSyslogStream(r, emit)
 }
+
+// clampFutureTS 把明显超前的时间戳夹到 now（保留原时间到 Raw，便于排查时钟问题）。
+func clampFutureTS(e *Entry, now time.Time) bool {
+	if e.TS.IsZero() || !e.TS.After(now.Add(maxFutureSkew)) {
+		return false
+	}
+	orig := e.TS
+	e.TS = now
+	tag := "orig_ts=" + orig.Format(time.RFC3339) + " "
+	if !strings.Contains(e.Raw, "orig_ts=") {
+		if e.Raw == "" {
+			e.Raw = tag + e.Msg
+		} else {
+			e.Raw = tag + e.Raw
+		}
+	}
+	return true
+}
+
+const maxFutureSkew = 5 * time.Minute
 
 // readSyslogStream 兼容两种 TCP 分帧：
 //   - RFC 6587 octet-counting：`<长度> <报文>`
@@ -223,8 +470,8 @@ func readSyslogStream(r *bufio.Reader, emit func([]byte)) error {
 			if sp <= 0 || sp > 10 {
 				// 不是长度前缀，退化成按行读
 				line, err := r.ReadBytes('\n')
-				if len(line) > 0 {
-					emit(bytes.TrimRight(line, "\r\n"))
+				if trimmed := bytes.TrimRight(line, "\r\n"); len(trimmed) > 0 {
+					emit(trimmed)
 				}
 				if err != nil {
 					return err
@@ -234,8 +481,8 @@ func readSyslogStream(r *bufio.Reader, emit func([]byte)) error {
 			n, convErr := strconv.Atoi(string(prefix[:sp]))
 			if convErr != nil || n <= 0 || n > 1<<20 {
 				line, err := r.ReadBytes('\n')
-				if len(line) > 0 {
-					emit(bytes.TrimRight(line, "\r\n"))
+				if trimmed := bytes.TrimRight(line, "\r\n"); len(trimmed) > 0 {
+					emit(trimmed)
 				}
 				if err != nil {
 					return err
@@ -249,7 +496,9 @@ func readSyslogStream(r *bufio.Reader, emit func([]byte)) error {
 			if _, err := io.ReadFull(r, msg); err != nil {
 				return err
 			}
-			emit(bytes.TrimRight(msg, "\n\r"))
+			if trimmed := bytes.TrimRight(msg, "\n\r"); len(trimmed) > 0 {
+				emit(trimmed)
+			}
 		}
 	}
 	for {
@@ -283,12 +532,16 @@ func (in *Ingestor) HandleHTTPIngest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "HTTP 写入已关闭", http.StatusForbidden)
 		return
 	}
-	if !cfg.AnonIngest {
-		token := r.Header.Get("X-Ingest-Token")
-		if token == "" {
-			token = r.URL.Query().Get("token")
+	// 来源 IP 白名单（仅针对有实际 TCP 来源地址的请求；统一网关 Unix socket 不限制）
+	if host := r.RemoteAddr; host != "" {
+		if h, _, err := net.SplitHostPort(host); err == nil && h != "" && !ipAllowed(h, cfg.IngestAllowIPs) {
+			in.blocked.Add(1)
+			http.Error(w, "来源 IP 不在白名单内", http.StatusForbidden)
+			return
 		}
-		if token != cfg.IngestToken {
+	}
+	if !cfg.AnonIngest {
+		if !ingestTokenOK(r, cfg.IngestToken) {
 			http.Error(w, "token 无效", http.StatusUnauthorized)
 			return
 		}
@@ -364,6 +617,27 @@ func (in *Ingestor) HandleHTTPIngest(w http.ResponseWriter, r *http.Request) {
 		count++
 	}
 	writeJSON(w, map[string]any{"ok": true, "count": count})
+}
+
+// ingestTokenOK 校验 HTTP 写入 Token：支持 X-Ingest-Token 头、Authorization: Bearer 与 ?token=，
+// 用常量时间比较避免计时侧信道。
+func ingestTokenOK(r *http.Request, want string) bool {
+	if want == "" {
+		return false
+	}
+	got := r.Header.Get("X-Ingest-Token")
+	if got == "" {
+		if auth := r.Header.Get("Authorization"); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			got = strings.TrimSpace(auth[7:])
+		}
+	}
+	if got == "" {
+		got = r.URL.Query().Get("token")
+	}
+	if got == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
 func firstNonEmpty(vals ...string) string {

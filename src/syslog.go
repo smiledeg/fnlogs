@@ -1,6 +1,7 @@
 package main
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,11 @@ type Entry struct {
 	Proto    string    `json:"proto"`
 	Msg      string    `json:"msg"`
 	Raw      string    `json:"raw,omitempty"`
+	// RFC 5424 元数据（PROCID / MSGID / 结构化数据）；原样保留在 Raw 中
+	ProcID       string `json:"procid,omitempty"`
+	MsgID        string `json:"msgid,omitempty"`
+	StructData   string `json:"sd,omitempty"`
+	KeepRaw      bool   `json:"-"`
 	// TSMs 便于前端直接使用，避免时区解析歧义
 	TSMs int64 `json:"ts"`
 }
@@ -83,9 +89,11 @@ func ParseSyslog(raw []byte, now time.Time) Entry {
 
 	// RFC 5424：VERSION SP TIMESTAMP SP HOSTNAME SP APP-NAME SP PROCID SP MSGID SP SD [SP MSG]
 	if len(s) > 2 && s[0] >= '1' && s[0] <= '9' && s[1] == ' ' {
-		if ts, host, app, msg, ok := parse5424(s[2:], now); ok {
-			e.TS, e.Host, e.App, e.Msg = ts, host, app, msg
+		if m, ok := parse5424(s[2:], now); ok {
+			e.TS, e.Host, e.App, e.Msg = m.ts, m.host, m.app, m.msg
+			e.ProcID, e.MsgID, e.StructData = m.procid, m.msgid, m.sd
 			e.Raw = txt
+			e.KeepRaw = m.procid != "" || m.msgid != "" || m.sd != ""
 			return e
 		}
 	}
@@ -99,6 +107,15 @@ func ParseSyslog(raw []byte, now time.Time) Entry {
 		}
 	}
 
+	// 非标准时间戳启发式：没有 PRI 的 ISO 前缀（2026-12-27 22:43:01 host app: msg
+	// 或 2026-12-27T22:43:01Z ...），很多应用/容器日志长这样
+	if ts, rest, ok := parseISOPrefix(s, now); ok {
+		host, app, msg := parseRestHostTag(rest)
+		e.TS, e.Host, e.App, e.Msg = ts, host, app, msg
+		e.Raw = txt
+		return e
+	}
+
 	e.Msg = s
 	e.Raw = txt
 	if !utf8.ValidString(e.Msg) {
@@ -107,28 +124,41 @@ func ParseSyslog(raw []byte, now time.Time) Entry {
 	return e
 }
 
-func parse5424(b string, now time.Time) (ts time.Time, host, app, msg string, ok bool) {
+type syslog5424 struct {
+	ts              time.Time
+	host, app       string
+	procid, msgid   string
+	sd              string
+	msg             string
+}
+
+func parse5424(b string, now time.Time) (syslog5424, bool) {
+	var m syslog5424
 	fields := make([]string, 0, 5)
 	rest := b
 	for i := 0; i < 5; i++ {
 		sp := strings.IndexByte(rest, ' ')
 		if sp < 0 {
-			return now, "", "", "", false
+			return m, false
 		}
 		fields = append(fields, rest[:sp])
 		rest = rest[sp+1:]
 	}
-	ts = parseTimestamp(fields[0], now)
-	host = nilDash(fields[1])
-	app = nilDash(fields[2])
-	// 跳过结构化数据
+	m.ts = parseTimestamp(fields[0], now)
+	m.host = nilDash(fields[1])
+	m.app = nilDash(fields[2])
+	m.procid = nilDash(fields[3])
+	m.msgid = nilDash(fields[4])
+	// 结构化数据：保留原文（"-" 表示无）
 	if strings.HasPrefix(rest, "-") {
 		rest = rest[1:]
 	} else if strings.HasPrefix(rest, "[") {
-		rest = rest[skipStructuredData(rest):]
+		n := skipStructuredData(rest)
+		m.sd = strings.TrimSpace(rest[:n])
+		rest = rest[n:]
 	}
-	msg = strings.TrimPrefix(rest, " ")
-	return ts, host, app, msg, true
+	m.msg = strings.TrimPrefix(rest, " ")
+	return m, true
 }
 
 // skipStructuredData 返回结构化数据结束后的偏移（[id k="v"][id2 ...] 形式）。
@@ -208,6 +238,93 @@ func nilDash(s string) string {
 		return ""
 	}
 	return s
+}
+
+var isoPrefixRe = regexp.MustCompile(`^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T ](\d{2}:\d{2}:\d{2})(?:[.,](\d{1,6}))?(Z|[+-]\d{2}:?\d{2})?\s*`)
+
+// parseISOPrefix 解析没有 PRI 的 ISO 风格行首时间戳，返回时间与剩余文本。
+func parseISOPrefix(s string, now time.Time) (time.Time, string, bool) {
+	m := isoPrefixRe.FindStringSubmatch(s)
+	if m == nil {
+		return now, "", false
+	}
+	loc := now.Location()
+	if z := m[6]; z != "" && z != "Z" && z != "z" {
+		loc = time.FixedZone("", parseTZOffset(z))
+	} else if z == "Z" || z == "z" {
+		loc = time.UTC
+	}
+	hms := strings.Split(m[4], ":")
+	hh, _ := strconv.Atoi(hms[0])
+	mm, _ := strconv.Atoi(hms[1])
+	ss, _ := strconv.Atoi(hms[2])
+	ns := 0
+	if frac := m[5]; frac != "" {
+		for len(frac) < 9 {
+			frac += "0"
+		}
+		ns, _ = strconv.Atoi(frac[:9])
+	}
+	y, _ := strconv.Atoi(m[1])
+	mo, _ := strconv.Atoi(m[2])
+	d, _ := strconv.Atoi(m[3])
+	if mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59 {
+		return now, "", false
+	}
+	ts := time.Date(y, time.Month(mo), d, hh, mm, ss, ns, loc)
+	return ts, strings.TrimSpace(s[len(m[0]):]), true
+}
+
+func parseTZOffset(z string) int {
+	sign := 1
+	if strings.HasPrefix(z, "-") {
+		sign = -1
+	}
+	z = strings.TrimLeft(z, "+-")
+	z = strings.ReplaceAll(z, ":", "")
+	h, m := 0, 0
+	if len(z) >= 4 {
+		h, _ = strconv.Atoi(z[:2])
+		m, _ = strconv.Atoi(z[2:4])
+	} else if len(z) == 2 {
+		h, _ = strconv.Atoi(z)
+	}
+	return sign * (h*3600 + m*60)
+}
+
+// parseRestHostTag 解析时间戳后面的 [HOST] [TAG:] MSG 部分（容错为启发式）。
+func parseRestHostTag(rest string) (host, app, msg string) {
+	if rest == "" {
+		return "", "", ""
+	}
+	sp := strings.IndexByte(rest, ' ')
+	if sp < 0 {
+		if a, mseg := splitTag(rest); a != "" {
+			return "", a, mseg
+		}
+		return "", "", rest
+	}
+	first := rest[:sp]
+	tail := rest[sp+1:]
+	if !strings.Contains(first, ":") && len(first) <= 64 && looksLikeHost(first) && strings.Contains(tail, ":") {
+		a, mseg := splitTag(tail)
+		return nilDash(first), a, mseg
+	}
+	a, mseg := splitTag(rest)
+	return "", a, mseg
+}
+
+func looksLikeHost(s string) bool {
+	if s == "" || strings.HasPrefix(s, "-") {
+		return false
+	}
+	for _, r := range s {
+		if r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '.' || r == '-' || r == '_' || r == ':' || r == '(' || r == ')' || r > 127 {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func parseTimestamp(s string, now time.Time) time.Time {

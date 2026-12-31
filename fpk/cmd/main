@@ -42,13 +42,18 @@ start() {
   cd "$APPDEST" || exit 1
   nohup "$BIN" --port "$PORT" --socket "$SOCK" --log "$LOG" >> "$LOG" 2>&1 &
   echo $! > "$PIDFILE"
-  for _ in $(seq 1 30); do
-    sleep 0.5
+  # 就绪判断：统一网关 socket 或直连端口任一可用即可。
+  # 仅检测 TCP 端口时，若用户关闭了「允许直连网址访问」(8622 不监听)，
+  # 每次启动都会空等 15 秒，应用中心表现为「启动很慢」。
+  for _ in $(seq 1 75); do
+    sleep 0.2
     if ! is_running; then
       break
     fi
+    if [ -S "$SOCK" ]; then
+      exit 0
+    fi
     if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
-      exec 3>&- 2>/dev/null
       exit 0
     fi
   done

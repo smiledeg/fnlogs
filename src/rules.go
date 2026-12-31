@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -23,6 +24,20 @@ func compileRegex(p string) (*regexp.Regexp, error) {
 	return regexp.Compile(p)
 }
 
+var regexCache sync.Map // pattern -> *regexp.Regexp
+
+func cachedRegex(p string) *regexp.Regexp {
+	if v, ok := regexCache.Load(p); ok {
+		return v.(*regexp.Regexp)
+	}
+	re, err := compileRegex(p)
+	if err != nil {
+		return nil
+	}
+	regexCache.Store(p, re)
+	return re
+}
+
 // Rule 是一条日志推送规则：新日志入库时实时匹配，命中关键词即可进入合并窗口，
 // 到点后推送一次；窗口内相同命中（同设备+同程序+同内容）合并成一条带计数的通知。
 //   - Keyword：空格分隔的多个词按「且」匹配（同一条日志必须同时包含所有词）；留空=不过滤
@@ -36,6 +51,8 @@ type Rule struct {
 	Enabled   bool   `json:"enabled"`
 	Host      string `json:"host"`
 	SevMax    int    `json:"sev_max"`
+	Facility  int    `json:"facility"` // -1=不限，0-23=指定 facility
+	Regex     bool   `json:"regex"`    // 关键词/排除词按 Go RE2 正则匹配
 	Keyword   string `json:"keyword"`
 	Exclude   string `json:"exclude"`
 	WindowSec int    `json:"window_sec,omitempty"`
@@ -47,6 +64,19 @@ type Rule struct {
 	LastFire  int64  `json:"last_fire"`
 	LastCount int64  `json:"last_count"`
 	Fired     int64  `json:"fired"`
+}
+
+// UnmarshalJSON 让未传 facility 的旧客户端/旧脚本默认不限设施（-1），
+// 而显式传 0 仍表示过滤 kern 设施。
+func (r *Rule) UnmarshalJSON(b []byte) error {
+	type alias Rule
+	var a alias
+	a.Facility = -1
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = Rule(a)
+	return nil
 }
 
 type Alert struct {
@@ -61,7 +91,7 @@ type Alert struct {
 }
 
 func (s *Store) Rules() ([]Rule, error) {
-	rows, err := s.db.Query(`SELECT id,name,enabled,host,sev_max,keyword,COALESCE(exclude,''),
+	rows, err := s.db.Query(`SELECT id,name,enabled,host,sev_max,COALESCE(facility,-1),COALESCE(regex,0),keyword,COALESCE(exclude,''),
 		window_sec,threshold,COALESCE(merge_sec,60),cooldown,channel,target,last_fire,last_count,fired
 		FROM rules ORDER BY id`)
 	if err != nil {
@@ -71,13 +101,14 @@ func (s *Store) Rules() ([]Rule, error) {
 	out := []Rule{}
 	for rows.Next() {
 		var r Rule
-		var en int
-		if err := rows.Scan(&r.ID, &r.Name, &en, &r.Host, &r.SevMax, &r.Keyword, &r.Exclude,
+		var en, reg int
+		if err := rows.Scan(&r.ID, &r.Name, &en, &r.Host, &r.SevMax, &r.Facility, &reg, &r.Keyword, &r.Exclude,
 			&r.WindowSec, &r.Threshold, &r.MergeSec, &r.Cooldown, &r.Channel, &r.Target,
 			&r.LastFire, &r.LastCount, &r.Fired); err != nil {
 			return nil, err
 		}
 		r.Enabled = en != 0
+		r.Regex = reg != 0
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -107,6 +138,21 @@ func (s *Store) SaveRule(r Rule) (int64, error) {
 	if r.SevMax < 0 || r.SevMax > 7 {
 		r.SevMax = 7
 	}
+	if r.Facility < 0 || r.Facility > 23 {
+		r.Facility = -1
+	}
+	if r.Regex {
+		if r.Keyword != "" {
+			if _, err := compileRegex(r.Keyword); err != nil {
+				return 0, fmt.Errorf("关键词正则无效：%v", err)
+			}
+		}
+		if r.Exclude != "" {
+			if _, err := compileRegex(r.Exclude); err != nil {
+				return 0, fmt.Errorf("排除词正则无效：%v", err)
+			}
+		}
+	}
 	en := 0
 	if r.Enabled {
 		en = 1
@@ -115,15 +161,15 @@ func (s *Store) SaveRule(r Rule) (int64, error) {
 		r.Channel = "webhook"
 	}
 	if r.ID > 0 {
-		_, err := s.db.Exec(`UPDATE rules SET name=?,enabled=?,host=?,sev_max=?,keyword=?,exclude=?,
+		_, err := s.db.Exec(`UPDATE rules SET name=?,enabled=?,host=?,sev_max=?,facility=?,regex=?,keyword=?,exclude=?,
 			window_sec=?,threshold=?,merge_sec=?,cooldown=?,channel=?,target=? WHERE id=?`,
-			r.Name, en, r.Host, r.SevMax, r.Keyword, r.Exclude, r.WindowSec, r.Threshold,
+			r.Name, en, r.Host, r.SevMax, r.Facility, boolInt(r.Regex), r.Keyword, r.Exclude, r.WindowSec, r.Threshold,
 			r.MergeSec, r.Cooldown, r.Channel, r.Target, r.ID)
 		return r.ID, err
 	}
-	res, err := s.db.Exec(`INSERT INTO rules(name,enabled,host,sev_max,keyword,exclude,window_sec,threshold,merge_sec,cooldown,channel,target)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-		r.Name, en, r.Host, r.SevMax, r.Keyword, r.Exclude, r.WindowSec, r.Threshold,
+	res, err := s.db.Exec(`INSERT INTO rules(name,enabled,host,sev_max,facility,regex,keyword,exclude,window_sec,threshold,merge_sec,cooldown,channel,target)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.Name, en, r.Host, r.SevMax, r.Facility, boolInt(r.Regex), r.Keyword, r.Exclude, r.WindowSec, r.Threshold,
 		r.MergeSec, r.Cooldown, r.Channel, r.Target)
 	if err != nil {
 		return 0, err
@@ -219,6 +265,7 @@ type AlertEngine struct {
 	pending    map[string]*pendingBatch
 	lastNotify map[string]int64 // 指纹 -> 上次推送时间（冷却）
 	lastGlobal int64            // 全局上次发送时间（全局限速）
+	win        map[string][]int64 // 阈值规则命中时间窗口：key -> 命中毫秒时间戳列表
 }
 
 func NewAlertEngine(s *Store) *AlertEngine {
@@ -228,6 +275,7 @@ func NewAlertEngine(s *Store) *AlertEngine {
 		out:        make(chan pushJob, 2048),
 		pending:    map[string]*pendingBatch{},
 		lastNotify: map[string]int64{},
+		win:        map[string][]int64{},
 	}
 }
 
@@ -294,6 +342,9 @@ func matchRule(r Rule, e Entry) bool {
 	if e.Severity > r.SevMax {
 		return false
 	}
+	if r.Facility >= 0 && e.Facility != r.Facility {
+		return false
+	}
 	if r.Host != "" {
 		okHost, _ := path.Match(strings.ToLower(r.Host), strings.ToLower(e.Host))
 		okIP := false
@@ -303,6 +354,20 @@ func matchRule(r Rule, e Entry) bool {
 		if !okHost && !okIP {
 			return false
 		}
+	}
+	if r.Regex {
+		if r.Keyword != "" {
+			re := cachedRegex(r.Keyword)
+			if re == nil || !re.MatchString(e.Msg) {
+				return false
+			}
+		}
+		if r.Exclude != "" {
+			if re := cachedRegex(r.Exclude); re != nil && re.MatchString(e.Msg) {
+				return false
+			}
+		}
+		return true
 	}
 	msg := strings.ToLower(e.Msg)
 	if r.Keyword != "" {
@@ -350,6 +415,51 @@ func (e *AlertEngine) handleEntry(ent Entry) {
 		if !matchRule(r, ent) {
 			continue
 		}
+		// 阈值规则：同一台设备在 WindowSec 内命中达到 Threshold 条才触发（滑动窗口）
+		if r.Threshold > 1 {
+			key := fmt.Sprintf("t:%d|%s|%s", r.ID, ent.Host, ent.IP)
+			if last, ok := e.lastNotify[key]; ok && nowMs-last < int64(r.Cooldown)*1000 {
+				continue
+			}
+			win := r.WindowSec
+			if win <= 0 {
+				win = 60
+			}
+			cut := nowMs - int64(win)*1000
+			hits := e.win[key]
+			kept := hits[:0]
+			for _, t := range hits {
+				if t > cut {
+					kept = append(kept, t)
+				}
+			}
+			kept = append(kept, nowMs)
+			e.win[key] = kept
+			if len(kept) < r.Threshold {
+				continue
+			}
+			firstMs := kept[0]
+			if b := e.pending[key]; b != nil {
+				b.count = len(kept)
+				b.entry = ent
+				b.lastMs = nowMs
+				if firstMs < b.firstMs || b.firstMs <= 0 {
+					b.firstMs = firstMs
+				}
+			} else {
+				merge := r.MergeSec
+				if merge <= 0 {
+					merge = 60
+				}
+				e.pending[key] = &pendingBatch{
+					key: key, rule: r, entry: ent,
+					firstMs: firstMs, lastMs: nowMs, count: len(kept),
+					deadline: now.Add(time.Duration(merge) * time.Second),
+				}
+			}
+			delete(e.win, key)
+			continue
+		}
 		fp := entryFingerprint(r.ID, ent)
 		if last, ok := e.lastNotify[fp]; ok && nowMs-last < int64(r.Cooldown)*1000 {
 			continue // 重复提醒冷却期内：不重复推送
@@ -379,8 +489,32 @@ func (e *AlertEngine) handleEntry(ent Entry) {
 	}
 }
 
+// pruneWindows 清理长时间没有新命中的滑动窗口，避免内存无限增长。
+func (e *AlertEngine) pruneWindows(nowMs int64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.win) == 0 {
+		return
+	}
+	cut := nowMs - 3600*1000
+	for k, hits := range e.win {
+		i := 0
+		for i < len(hits) && hits[i] <= cut {
+			i++
+		}
+		if i > 0 {
+			if i >= len(hits) {
+				delete(e.win, k)
+			} else {
+				e.win[k] = append([]int64(nil), hits[i:]...)
+			}
+		}
+	}
+}
+
 func (e *AlertEngine) flushDue() {
 	now := time.Now()
+	e.pruneWindows(now.UnixMilli())
 	e.mu.Lock()
 	var jobs []pushJob
 	for k, b := range e.pending {
@@ -413,8 +547,33 @@ func (e *AlertEngine) sender(ctx context.Context) {
 	}
 }
 
+// inAlertMaintenance 判断当前是否处于告警维护窗口或临时静音期。
+// 支持跨天窗口（如 23:00-06:00）。
+func inAlertMaintenance(cfg Config, now time.Time) bool {
+	if cfg.AlertMuteUntil > now.UnixMilli() {
+		return true
+	}
+	if !cfg.MaintEnable {
+		return false
+	}
+	start, end := cfg.MaintStart, cfg.MaintEnd
+	if start == "" || end == "" || start == end {
+		return false
+	}
+	hm := now.Format("15:04")
+	if start < end {
+		return hm >= start && hm < end
+	}
+	return hm >= start || hm < end
+}
+
 func (e *AlertEngine) processJob(ctx context.Context, job pushJob) {
 	cfg := getCfg()
+	// 维护窗口 / 临时静音期间不发告警通知（也不写告警记录）
+	if inAlertMaintenance(cfg, time.Now()) {
+		log.Printf("告警处于维护窗口或临时静音，跳过推送（规则 %s）", job.rule.Name)
+		return
+	}
 	// 全局最小发送间隔：所有规则/通道共用，防止推送平台限流
 	gap := time.Duration(clampPushInterval(cfg.PushMinIntervalSec)) * time.Second
 	e.mu.Lock()
@@ -432,7 +591,24 @@ func (e *AlertEngine) processJob(ctx context.Context, job pushJob) {
 		}
 	}
 	msg := buildPushMessage(e.store, job.rule, job.entry, job.count, job.firstMs, job.lastMs)
-	err := sendPushNotification(cfg, job.rule.Channel, job.rule.Target, msg)
+	var err error
+	// 推送失败有限重试：最多 3 次（失败后等 2s、4s），仍受上面的全局限速约束
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Duration(1<<uint(attempt)) * time.Second):
+			}
+			e.mu.Lock()
+			e.lastGlobal = time.Now().UnixMilli()
+			e.mu.Unlock()
+		}
+		err = sendPushNotification(cfg, job.rule.Channel, job.rule.Target, msg)
+		if err == nil {
+			break
+		}
+	}
 	sentAt := time.Now().UnixMilli()
 	e.mu.Lock()
 	e.lastGlobal = sentAt

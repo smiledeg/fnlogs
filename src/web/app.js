@@ -28,6 +28,9 @@ const state = {
   openedLogId: null,
   archFiles: [],
   archShowAll: false,
+  ctxWindow: 30,
+  savedQueries: [],
+  settingsSec: 'collect',
 };
 
 const SEV = ['紧急', '警报', '严重', '错误', '警告', '通知', '信息', '调试'];
@@ -43,7 +46,7 @@ const TITLES = {
   devices: ['设备', '自动发现的上报来源'],
   rules: ['告警与规则', '命中关键词即推送 · 合并窗口 · 冷却'],
   reports: ['AI 报告', '按设备逐台分析，结论先行的结构化报告'],
-  settings: ['设置', '采集通道、存储与归档、访问与安全、AI 与通知'],
+  settings: ['设置', '采集通道、告警与维护、归档与备份、AI 分析与报告、访问与通知、设备接入'],
 };
 
 /* ---------------- 基础工具 ---------------- */
@@ -155,6 +158,27 @@ function applySideCollapsed(v) {
   try { localStorage.setItem('fnlogs-side-collapsed', v ? '1' : '0'); } catch (e) { /* ignore */ }
 }
 
+/* ---------------- 设置页顶部分区导航（一个功能一个页面） ---------------- */
+function showSettingsSection(sec, keepScroll) {
+  const cards = $$('#view-settings .card[data-sec]');
+  if (!cards.length) return;
+  if (!cards.some(c => c.dataset.sec === sec)) sec = cards[0].dataset.sec;
+  state.settingsSec = sec;
+  $$('#settingsNav .settings-tab').forEach(b => b.classList.toggle('on', b.dataset.sec === sec));
+  cards.forEach(c => {
+    const on = c.dataset.sec === sec;
+    if (on) c.classList.add('sec-active');
+    else c.classList.remove('sec-active');
+  });
+  if (!keepScroll && $('#viewWrap')) $('#viewWrap').scrollTop = 0;
+  const inner = $('#settingsNav .settings-nav-inner');
+  const tab = $('#settingsNav .settings-tab.on');
+  if (inner && tab) {
+    const left = tab.offsetLeft - inner.clientWidth / 2 + tab.offsetWidth / 2;
+    try { inner.scrollTo({ left: Math.max(0, left), behavior: 'smooth' }); } catch (e) { inner.scrollLeft = Math.max(0, left); }
+  }
+}
+
 /* ---------------- 视图切换 ---------------- */
 
 function openSide() { $('#side').classList.add('open'); $('#sideMask').classList.add('show'); }
@@ -184,7 +208,7 @@ function showView(v) {
   if (v === 'devices') loadDevices();
   if (v === 'rules') { loadRules(); loadAlerts(); }
   if (v === 'reports') loadReports();
-  if (v === 'settings') loadConfig();
+  if (v === 'settings') { showSettingsSection(state.settingsSec || 'collect', true); loadConfig(); }
   if (location.hash !== '#' + v) history.replaceState(null, '', '#' + v);
 }
 
@@ -410,6 +434,25 @@ function renderDeviceRank(top) {
     </div>`).join('');
 }
 
+function renderSourceRank(list) {
+  const box = $('#sourceRank');
+  if (!box) return;
+  const arr = (list || []).filter(x => (x.n || 0) > 0 || (x.dropped || 0) > 0).slice(0, 8);
+  if (!arr.length) { box.innerHTML = '<div class="empty">最近 5 分钟没有日志入库</div>'; return; }
+  const max = Math.max(1, ...arr.map(x => (x.n || 0) + (x.dropped || 0)));
+  box.innerHTML = arr.map((h, i) => {
+    const total = (h.n || 0) + (h.dropped || 0);
+    return `<div class="rank-row">
+      <span class="rank-ico">${i + 1}</span>
+      <div class="rank-main">
+        <div class="rank-name"><span style="color:var(--txt);font-family:var(--sans);font-size:12px">${esc(shortHost(h.host || h.ip))}<span style="font-family:var(--mono);margin-left:6px;color:var(--dim-2);font-size:10px">${esc(h.ip || '')}</span></span><span>${(total / max * 100).toFixed(0)}%</span></div>
+        <div class="rank-bar"><i style="width:${Math.max(6, total / max * 100).toFixed(1)}%"></i></div>
+      </div>
+      <span class="rank-val">${fmtInt(h.n || 0)}${h.dropped ? `<span class="drop-tag">丢 ${fmtInt(h.dropped)}</span>` : ''}</span>
+    </div>`;
+  }).join('');
+}
+
 function renderAlertMini(recent) {
   const box = $('#alertMini');
   if (!box) return;
@@ -456,7 +499,14 @@ async function loadOverview(first) {
     renderDonut(o.severity || {}, !!first);
     renderDeviceRank(o.top_hosts || []);
     renderAlertMini(o.recent || []);
-    if (first) refreshDeviceOptions();
+    renderSourceRank(o.top_sources || []);
+    const dw = $('#diskWarn');
+    if (dw) {
+      if (o.disk_low) {
+        dw.style.display = 'flex';
+        $('#diskWarnText').textContent = `数据盘可用空间仅 ${fmtSize(o.disk_free_mb)}，低于告警线 ${o.disk_warn_mb} MB；系统会自动清理最旧日志并记录「磁盘空间不足」告警，请尽快检查 NAS 存储空间或调整保留策略。`;
+      } else dw.style.display = 'none';
+    }
   } catch (e) {
     toast('加载概览失败：' + e.message, true);
   }
@@ -761,6 +811,7 @@ function logDetailHtml(e) {
     <pre class="log-raw"></pre>
     <div class="log-detail-actions">
       <button class="btn ghost sm" data-act="copy-log" type="button">复制原文</button>
+      <button class="btn ghost sm" data-act="ctx-log" type="button">上下文 ±${state.ctxWindow} 秒</button>
       <button class="btn sm" data-act="ask-log" type="button">✦ 问 AI 这条日志</button>
     </div>
   </div>`;
@@ -824,6 +875,8 @@ async function doSearch(reset) {
             ev2.stopPropagation();
             openAIChat({ logs: [e], question: '请分析这条日志报错的原因，并给出排查与处理建议。' });
           };
+          const ctxBtn = det.querySelector('[data-act="ctx-log"]');
+          if (ctxBtn) ctxBtn.onclick = ev2 => { ev2.stopPropagation(); showLogContext(det, e); };
         }
       });
       frag.appendChild(row);
@@ -838,6 +891,86 @@ async function doSearch(reset) {
     toast('搜索失败：' + e.message, true);
     if (reset) $('#searchList').innerHTML = `<div class="empty">${esc(e.message)}</div>`;
   }
+}
+
+/* ---------------- 检索体验：上下文 / 分组统计 / 保存查询 ---------------- */
+
+async function showLogContext(det, e) {
+  const old = det.querySelector('.log-ctx');
+  if (old) { old.remove(); return; }
+  const box = document.createElement('div');
+  box.className = 'log-ctx';
+  box.innerHTML = '<div class="dim" style="font-size:11px;padding:4px 6px">加载上下文…</div>';
+  det.appendChild(box);
+  try {
+    const r = await api(`logs/context?id=${encodeURIComponent(e.id)}&window=${state.ctxWindow}`);
+    const logs = r.logs || [];
+    box.innerHTML = `<div class="dim" style="font-size:11px;padding:2px 6px 6px">±${r.window} 秒内共 ${logs.length} 条（当前行高亮）</div>` +
+      logs.map(l => `<div class="log-ctx-row${l.id === e.id ? ' cur' : ''}">
+        <span>${fmtTime(l.ts, true)}</span>
+        <span title="${esc(l.ip || '')}">${esc(shortHost(l.host || l.ip))}</span>
+        <span>${sevBadge(l.severity)}</span>
+        <span title="${esc(l.msg || '')}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(l.msg || '')}</span>
+      </div>`).join('');
+  } catch (err) {
+    box.innerHTML = `<div class="dim" style="font-size:11px;padding:4px 6px">加载上下文失败：${esc(err.message)}</div>`;
+  }
+}
+
+async function openGroupsModal() {
+  try {
+    const r = await api('logs/groups?' + searchQS());
+    const apps = r.apps || [], facs = r.facilities || [];
+    const row = (name, n, max) => `<div class="grp-row"><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(name)}</span><b style="font-family:var(--mono)">${fmtInt(n)}</b></div>`;
+    const maxA = Math.max(1, ...apps.map(x => x.n || 0));
+    const maxF = Math.max(1, ...facs.map(x => x.n || 0));
+    $('#modal').className = 'modal wide';
+    $('#modal').innerHTML = `
+      <div style="display:flex;align-items:flex-start;gap:10px">
+        <div style="flex:1;min-width:0"><h3>分组统计</h3><div class="sub">当前筛选条件下按程序（app）与设施（facility）计数，Top 30</div></div>
+        <button class="modal-close" id="grpClose" type="button" aria-label="关闭">×</button>
+      </div>
+      <div class="grp-grid" style="margin-top:12px">
+        <div><div class="dim" style="font-size:11px;margin-bottom:4px">按程序（app）</div>${apps.length ? apps.map(x => row(x.name, x.n, maxA)).join('') : '<div class="empty">没有数据</div>'}</div>
+        <div><div class="dim" style="font-size:11px;margin-bottom:4px">按设施（facility）</div>${facs.length ? facs.map(x => row(x.name, x.n, maxF)).join('') : '<div class="empty">没有数据</div>'}</div>
+      </div>
+      <div class="actions"><button class="btn ghost" id="grpClose2" type="button">关闭</button></div>`;
+    showMaskEl($('#mask'));
+    $('#grpClose').onclick = closeModal;
+    $('#grpClose2').onclick = closeModal;
+  } catch (e) { toast('分组统计失败：' + e.message, true); }
+}
+
+const SAVED_Q_KEY = 'fnlogs-saved-queries';
+
+function loadSavedQueries() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(SAVED_Q_KEY) || '[]');
+    state.savedQueries = Array.isArray(arr) ? arr.filter(x => x && x.name) : [];
+  } catch (e) { state.savedQueries = []; }
+  renderSavedQueries();
+}
+function persistSavedQueries() {
+  try { localStorage.setItem(SAVED_Q_KEY, JSON.stringify(state.savedQueries)); } catch (e) { /* ignore */ }
+  renderSavedQueries();
+}
+function renderSavedQueries() {
+  const sel = $('#savedSel');
+  if (!sel) return;
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">已保存查询…</option>' + state.savedQueries.map((q, i) =>
+    `<option value="${i}">${esc(q.name)}</option>`).join('');
+  if (cur && state.savedQueries[Number(cur)]) sel.value = cur;
+}
+function applySavedQuery(q) {
+  if (!q) return;
+  state.range = q.range || '24h';
+  $$('#rangeSeg button').forEach(b => b.classList.toggle('on', b.dataset.range === state.range));
+  if ($('#sHost')) $('#sHost').value = q.host || '';
+  if ($('#sSev')) $('#sSev').value = q.sev || '';
+  if ($('#sQ')) $('#sQ').value = q.q || '';
+  if ($('#sRegex')) $('#sRegex').checked = !!q.regex;
+  doSearch(true);
 }
 
 /* ---------------- 设备 ---------------- */
@@ -1004,6 +1137,9 @@ function openDeviceEdit(dev) {
         <label class="fld"><span>别名（留空则显示主机名）</span><input type="text" id="dvAlias" value="${esc(dev.alias || '')}" placeholder="例如：路由器 / 车库摄像头" autocomplete="off"></label>
         <label class="fld"><span>备注</span><input type="text" id="dvNote" value="${esc(dev.note || '')}" placeholder="可选" autocomplete="off"></label>
       </div>
+      <label class="fld"><span>设备沉默告警阈值（分钟：0=用全局设置，-1=该设备不告警，>0=自定义）</span>
+        <input type="number" id="dvSilence" min="-1" max="10080" value="${Number(dev.silence_min) || 0}" style="max-width:180px">
+      </label>
       <div class="fld"><span>设备图标（内置图标，或上传一张自己的图片；仅保存在本机数据库）</span>
         <div class="icon-picker" id="dvIcons">
           <button type="button" class="icon-opt icon-auto" data-ic="" title="自动：按设备顺序轮换默认图标"><span class="icon-prev">A</span><small>自动</small></button>
@@ -1066,6 +1202,7 @@ function openDeviceEdit(dev) {
         note: $('#dvNote').value.trim(),
         muted: !!dev.muted,
         icon: selected,
+        silence_min: Number($('#dvSilence').value) || 0,
       });
       closeModal();
       toast('设备已保存');
@@ -1154,8 +1291,14 @@ function syncRuleTargetHint() {
 function rulePayload(r) {
   return {
     id: r.id || 0, name: r.name, enabled: r.enabled, host: r.host || '',
-    sev_max: Number(r.sev_max == null ? 7 : r.sev_max), keyword: r.keyword || '',
-    exclude: r.exclude || '', merge_sec: Number(r.merge_sec) || 60,
+    sev_max: Number(r.sev_max == null ? 7 : r.sev_max),
+    facility: Number(r.facility == null ? -1 : r.facility),
+    regex: !!r.regex,
+    keyword: r.keyword || '',
+    exclude: r.exclude || '',
+    window_sec: Number(r.window_sec) || 60,
+    threshold: Number(r.threshold) || 1,
+    merge_sec: Number(r.merge_sec) || 60,
     cooldown: Number(r.cooldown) || 300, channel: r.channel || 'webhook', target: r.target || '',
   };
 }
@@ -1178,12 +1321,16 @@ function renderRules(rules) {
         <label class="switch" title="${x.enabled ? '点击停用' : '点击启用'}"><input type="checkbox" data-rule-on="${x.id}"${x.enabled ? ' checked' : ''}><span></span></label>
       </div>
       <div class="rule-kw">
+        ${x.regex ? '<span class="chip teal">正则</span>' : ''}
+        ${(x.threshold || 1) > 1 ? `<span class="chip teal">阈值 ≥ ${x.threshold} 条 / ${x.window_sec || 60}s</span>` : ''}
         ${kw.length ? kw.map(k => `<span class="kw-tag">${esc(k)}</span>`).join('') : '<span class="chip">关键词留空 · 全部推送</span>'}
         ${ex.length ? `<span style="color:var(--dim-2);font-size:10.5px;align-self:center;margin-left:3px">排除</span>` + ex.map(k => `<span class="kw-tag ex">${esc(k)}</span>`).join('') : ''}
       </div>
       <div class="rule-desc">设备 <code>${esc(x.host || '全部设备')}</code> · 级别 ≤ <code>${SEV[x.sev_max] || x.sev_max}</code>
+        ${Number(x.facility) >= 0 ? ` · 设施 <code>${esc(FAC[x.facility] || x.facility)}</code>` : ''}
         ${x.last_fire ? ` · 上次触发 ${fmtRel(x.last_fire)}（命中 ${x.last_count} 条）` : ''}</div>
       <div class="rule-meta">
+        ${(x.threshold || 1) > 1 ? `<span class="chip">${x.window_sec || 60}s 内 ≥ ${x.threshold} 条</span>` : ''}
         <span class="chip">合并 ${x.merge_sec || 60}s</span>
         <span class="chip">冷却 ${Math.max(1, Math.round((x.cooldown || 300) / 60))}min</span>
         <span class="chip teal">${esc(RULE_CH_LABEL[x.channel] || x.channel)}</span>
@@ -1206,7 +1353,8 @@ async function loadRules() {
 }
 
 function openRuleModal(rule) {
-  const r = rule || { name: '', enabled: true, host: '', sev_max: 7, keyword: '', exclude: '', merge_sec: 60, cooldown: 300, channel: 'webhook', target: '' };
+  const r = rule || { name: '', enabled: true, host: '', sev_max: 7, facility: -1, regex: false, keyword: '', exclude: '', window_sec: 60, threshold: 1, merge_sec: 60, cooldown: 300, channel: 'webhook', target: '' };
+  const facOpts = ['<option value="-1">不限设施</option>'].concat(FAC.map((n, i) => `<option value="${i}">${i} · ${n}</option>`)).join('');
   const hostOpts = ['<option value="">全部设备</option>']
     .concat(state.devices.map(d => `<option value="${esc(d.host)}">${esc(d.alias || d.host)}</option>`)).join('');
   $('#modal').className = 'modal';
@@ -1224,10 +1372,26 @@ function openRuleModal(rule) {
           <select id="rmSev">${SEV.map((n, i) => `<option value="${i}" ${i === r.sev_max ? 'selected' : ''}>${i === 7 ? '全部级别（不限）' : n + ' 及更严重'}</option>`).join('')}</select>
         </label>
       </div>
-      <label class="fld"><span>关键词（空格分隔 = 且，一条日志需同时包含所有词；留空 = 不过滤，可用于推送全部日志）</span>
-        <input type="text" id="rmKw" value="${esc(r.keyword)}" placeholder="例如：ssh 失败">
+      <div class="row2">
+        <label class="fld"><span>设施 facility（过滤用，可限定 kern / daemon / auth 等）</span>
+          <select id="rmFacility">${facOpts}</select>
+        </label>
+        <label class="fld"><span>阈值窗口（秒；阈值 &gt; 1 时生效，同一设备窗口内命中达到条数才推送）</span>
+          <input type="number" id="rmWin" value="${r.window_sec || 60}" min="1" max="3600">
+        </label>
+      </div>
+      <div class="row2">
+        <label class="fld"><span>阈值条数（1 = 命中即推送；&gt;1 = 滑动窗口内累计达到条数才推送）</span>
+          <input type="number" id="rmThresh" value="${Math.max(1, Number(r.threshold) || 1)}" min="1" max="10000">
+        </label>
+        <label class="fld"><span>匹配模式</span>
+          <label class="check" style="height:34px;border:1px solid var(--line);border-radius:10px;padding:0 10px;background:var(--card-2);display:flex"><input type="checkbox" class="ui-sw" id="rmRegex"${r.regex ? ' checked' : ''}><span>关键词 / 排除词按正则匹配（Go RE2，默认忽略大小写）</span></label>
+        </label>
+      </div>
+      <label class="fld"><span>关键词（空格分隔 = 且，一条日志需同时包含所有词；留空 = 不过滤，可用于推送全部日志；开启正则后为一整个正则表达式）</span>
+        <input type="text" id="rmKw" value="${esc(r.keyword)}" placeholder="例如：ssh 失败，或 (?i)failed password for .* from">
       </label>
-      <label class="fld"><span>排除词（空格分隔，含任意一个词就不推送）</span>
+      <label class="fld"><span>排除词（空格分隔，含任意一个词就不推送；开启正则后为一整个正则，匹配则排除）</span>
         <input type="text" id="rmEx" value="${esc(r.exclude || '')}" placeholder="例如：普通登录规则填 ssh，即可排除 SSH 登录">
       </label>
       <div class="row2">
@@ -1252,6 +1416,7 @@ function openRuleModal(rule) {
       <button class="btn" id="rmSave" type="button">保存</button>
     </div>`;
   showMaskEl($('#mask'));
+  if ($('#rmFacility')) $('#rmFacility').value = String(Number(r.facility == null ? -1 : r.facility));
   $('#rmCh').onchange = syncRuleTargetHint;
   syncRuleTargetHint();
   $('#rmCancel').onclick = closeModal;
@@ -1262,8 +1427,12 @@ function openRuleModal(rule) {
       enabled: $('#rmOn').checked,
       host: $('#rmHost').value.trim(),
       sev_max: Number($('#rmSev').value),
+      facility: Number($('#rmFacility').value),
+      regex: $('#rmRegex').checked,
       keyword: $('#rmKw').value.trim(),
       exclude: $('#rmEx').value.trim(),
+      window_sec: Number($('#rmWin').value) || 60,
+      threshold: Math.max(1, Number($('#rmThresh').value) || 1),
       merge_sec: Number($('#rmMerge').value) || 60,
       cooldown: (Number($('#rmCool').value) || 5) * 60,
       channel: $('#rmCh').value,
@@ -1866,7 +2035,7 @@ function applyAIProvider(id) {
 
 /* ---------------- 设置 ---------------- */
 
-async function loadConfig() {
+async function loadConfig(light) {
   try {
     const r = await api('config');
     const c = r.config;
@@ -1888,6 +2057,23 @@ async function loadConfig() {
     $('#cfTail').value = (c.tail_paths || []).join('\n');
     $('#cfTailFmt').checked = !!c.tail_syslog_format;
     $('#cfDNS').checked = !!c.reverse_dns;
+    if ($('#cfAllowIPs')) $('#cfAllowIPs').value = (c.ingest_allow_ips || []).join('\n');
+    if ($('#cfRateLimit')) $('#cfRateLimit').value = c.source_rate_limit || 0;
+    if ($('#cfRedact')) $('#cfRedact').value = (c.redact_rules || []).join('\n');
+    if ($('#cfDiskWarn')) $('#cfDiskWarn').value = c.disk_warn_mb ?? 500;
+    if ($('#cfVacuumEnable')) $('#cfVacuumEnable').checked = !!c.vacuum_enable;
+    if ($('#cfVacuumHour')) $('#cfVacuumHour').value = c.vacuum_hour ?? 4;
+    if ($('#cfZombieDays')) $('#cfZombieDays').value = c.zombie_keep_days || 0;
+    if ($('#cfAlertKeep')) $('#cfAlertKeep').value = c.alert_keep_days ?? 90;
+    if ($('#cfReportKeep')) $('#cfReportKeep').value = c.report_keep_days ?? 180;
+    if ($('#cfAIKeep')) $('#cfAIKeep').value = c.ai_usage_keep_days ?? 365;
+    if ($('#cfSilenceMin')) $('#cfSilenceMin').value = c.silence_minutes || 0;
+    if ($('#cfSilenceCh')) $('#cfSilenceCh').value = c.silence_channel || 'webhook';
+    if ($('#cfSilenceTarget')) $('#cfSilenceTarget').value = c.silence_target || '';
+    if ($('#cfMaintEnable')) $('#cfMaintEnable').checked = !!c.maint_enable;
+    if ($('#cfMaintStart')) $('#cfMaintStart').value = c.maint_start || '00:00';
+    if ($('#cfMaintEnd')) $('#cfMaintEnd').value = c.maint_end || '06:00';
+    renderMuteState(c.alert_mute_until || 0);
     $('#cfRet').value = c.retention_days;
     $('#cfMax').value = c.max_db_mb;
     $('#cfUser').value = c.web_user || 'admin';
@@ -1934,7 +2120,7 @@ async function loadConfig() {
     $('#cfAIModelPick').disabled = true;
     $('#aiModelsMsg').textContent = savedBase
       ? '正在从接口获取模型列表…' : '先选择服务商（或在最下方填写自定义接口地址），再点「获取模型」';
-    if (savedBase) fetchAIModels(true);
+    if (savedBase && !light) fetchAIModels(true);
     $('#cfAIKey').value = '';
     $('#cfAIKey').placeholder = sec.ai_api_key_set
       ? `已设置（${sec.ai_api_key_masked || ''}）留空=不修改`
@@ -1944,7 +2130,7 @@ async function loadConfig() {
     $('#cfRepEnable').checked = !!c.report_enable;
     $('#cfRepAI').checked = !!c.report_ai;
     $('#cfRepHour').value = c.report_hour ?? 8;
-    await refreshDeviceOptions();
+    if (!light) await refreshDeviceOptions();
     if (combos.repScope) combos.repScope.setValue(c.report_devices || [], true);
     $('#aiStatusHint').textContent = c.ai_enable === false
       ? '总开关已关闭'
@@ -1953,19 +2139,24 @@ async function loadConfig() {
     state.clearAIKey = false;
     $('#cfFnSys').checked = !!c.fn_syslog_sync;
     $('#cfFnSysPath').value = c.fn_syslog_path || '';
-    loadFnSysStatus();
+    if (!light) loadFnSysStatus();
     $('#cfArchEnable').checked = !!c.archive_enable;
     $('#cfArchMB').value = c.archive_after_mb || '';
     $('#cfArchDays').value = c.archive_after_days || '';
     $('#cfArchDir').value = c.archive_dir || '';
-    loadArchive();
+    if (!light) loadArchive();
+    $('#cfBkEnable').checked = c.backup_enable !== false;
+    $('#cfBkHour').value = c.backup_hour ?? 3;
+    $('#cfBkKeep').value = c.backup_keep ?? 3;
+    $('#cfBkDir').value = c.backup_dir || '';
+    if (!light) loadBackup();
 
     const roots = r.authorized_paths || [];
     $('#cfAuthPaths').textContent = roots.length
       ? '已授权目录：' + roots.join('、')
       : '尚未授权任何目录。需要读取共享目录里的日志文件时，先到「应用设置 → 授权目录」里添加，否则路径会被跳过。';
     renderIngestCode();
-    loadDbInfo();
+    if (!light) loadDbInfo();
   } catch (e) { toast('读取设置失败：' + e.message, true); }
 }
 
@@ -2109,6 +2300,68 @@ async function openArchive(name) {
   run();
 }
 
+/* ---------------- 告警临时静音 ---------------- */
+function renderMuteState(until) {
+  const el = $('#muteState'), hint = $('#muteHint');
+  const left = (until || 0) - Date.now();
+  if (left > 0) {
+    const txt = `临时静音至 ${fmtTime(until, true)}（剩余约 ${Math.ceil(left / 60000)} 分钟）`;
+    if (el) el.textContent = txt;
+    if (hint) hint.textContent = '维护期间规则命中不会发送通知，也不写告警记录；到期自动恢复。';
+  } else {
+    if (el) el.textContent = '未静音';
+    if (hint) hint.textContent = '临时静音立即生效，期间规则命中不发送通知。';
+  }
+}
+async function saveAlertMute(until, label) {
+  try {
+    const c = Object.assign({}, state.cfg || {}, { alert_mute_until: until });
+    await api('config', c);
+    toast(label);
+    loadConfig();
+  } catch (e) { toast('保存失败：' + e.message, true); }
+}
+
+/* ---------------- 整库备份 ---------------- */
+function backupRowHtml(f) {
+  return `<div class="arch-row">
+      <div class="arch-name">${esc(f.name)}<span class="fmt">· 整库快照</span></div>
+      <div class="arch-acts">
+        <a class="btn ghost sm" href="api/backup/file?name=${encodeURIComponent(f.name)}" download>下载</a>
+        <button class="btn danger sm" data-bk-del="${esc(f.name)}" type="button">删除</button>
+      </div>
+      <div class="arch-meta">${esc(f.mod_time || fmtTime(f.mod_ts, true))} · ${fmtSize(f.size_mb)}</div>
+    </div>`;
+}
+
+function renderBackupList() {
+  const box = $('#bkList');
+  if (!box) return;
+  const files = (state.backup && state.backup.files) || [];
+  box.innerHTML = files.length
+    ? files.map(backupRowHtml).join('')
+    : '<div class="empty" style="padding:14px 0"><b>还没有整库备份</b>到点会自动生成，也可以点「立即备份」从当前数据库生成一份完整快照</div>';
+}
+
+async function loadBackup() {
+  try {
+    const r = await api('backup');
+    state.backup = r;
+    const parts = [];
+    parts.push(r.enabled ? `每日 ${pad(r.hour)}:00 自动备份` : '自动备份已关闭');
+    parts.push(`保留 ${r.keep} 份`);
+    if (r.disk_free_mb >= 0) parts.push(`磁盘剩余 ${fmtSize(r.disk_free_mb)}`);
+    if (r.last_ts) parts.push(`上次备份 ${fmtTime(r.last_ts, true)}`);
+    if (r.last_error) parts.push('上次错误：' + r.last_error);
+    const integ = r.integrity || {};
+    if (integ.ts) parts.push(`主库 quick_check：${integ.result === 'ok' ? '正常' : (integ.result || '未知')}`);
+    if ($('#bkHint')) $('#bkHint').textContent = parts.join(' · ');
+    renderBackupList();
+  } catch (e) {
+    if ($('#bkHint')) $('#bkHint').textContent = '读取备份失败：' + e.message;
+  }
+}
+
 async function loadDbInfo() {
   try {
     const s = await api('status');
@@ -2117,19 +2370,22 @@ async function loadDbInfo() {
   } catch (e) { /* ignore */ }
 }
 
-// 侧栏底部的存储 / 速率：无论从哪个页进入都先填上
+// 侧栏底部的存储 / 速率：走轻量的 /api/status（不再重复请求 /api/overview）
 async function refreshSideStatus() {
   try {
-    const o = await api('overview');
-    const pct = o.max_db_mb > 0 ? Math.min(100, o.db_size_mb / o.max_db_mb * 100) : 0;
+    const s = await api('status');
+    const st = s.stats || {};
+    const size = Number(st.db_size_mb || 0), rate = Number(st.rate || 0);
+    const maxMB = Number(s.max_db_mb || (state.cfg && state.cfg.max_db_mb) || 0);
+    const pct = maxMB > 0 ? Math.min(100, size / maxMB * 100) : 0;
     const rateEl = $('#sideLiveRate');
-    if (rateEl) rateEl.textContent = o.rate.toFixed(o.rate < 10 ? 1 : 0) + '/s';
-    const st = $('#sideStorageText');
-    if (st) st.textContent = `${fmtSize(o.db_size_mb)} / ${fmtSize(o.max_db_mb)}`;
+    if (rateEl) rateEl.textContent = rate.toFixed(rate < 10 ? 1 : 0) + '/s';
+    const el = $('#sideStorageText');
+    if (el) el.textContent = `${fmtSize(size)} / ${fmtSize(maxMB)}`;
     const bar = $('#sideStorageBar');
     if (bar) bar.style.width = pct.toFixed(1) + '%';
     const keep = $('#sideStorageKeep');
-    if (keep) keep.textContent = `保留 ${o.retention_days} 天`;
+    if (keep) keep.textContent = `保留 ${s.retention_days || (state.cfg && state.cfg.retention_days) || 30} 天`;
   } catch (e) { /* ignore */ }
 }
 
@@ -2203,6 +2459,20 @@ async function saveConfig() {
     tail_paths: $('#cfTail').value.split('\n').map(s => s.trim()).filter(Boolean),
     tail_syslog_format: $('#cfTailFmt').checked,
     reverse_dns: $('#cfDNS').checked,
+    ingest_allow_ips: $('#cfAllowIPs').value.split('\n').map(s => s.trim()).filter(Boolean),
+    source_rate_limit: Number($('#cfRateLimit').value) || 0,
+    redact_rules: $('#cfRedact').value.split('\n').map(s => s.trim()).filter(Boolean),
+    disk_warn_mb: Number($('#cfDiskWarn').value) || 0,
+    zombie_keep_days: Number($('#cfZombieDays').value) || 0,
+    alert_keep_days: Number($('#cfAlertKeep').value) || 0,
+    report_keep_days: Number($('#cfReportKeep').value) || 0,
+    ai_usage_keep_days: Number($('#cfAIKeep').value) || 0,
+    silence_minutes: Number($('#cfSilenceMin').value) || 0,
+    silence_channel: $('#cfSilenceCh').value || 'webhook',
+    silence_target: $('#cfSilenceTarget').value.trim(),
+    maint_enable: $('#cfMaintEnable').checked,
+    maint_start: $('#cfMaintStart').value.trim(),
+    maint_end: $('#cfMaintEnd').value.trim(),
     retention_days: Number($('#cfRet').value) || 30,
     max_db_mb: Number($('#cfMax').value) || 8192,
     web_user: ($('#cfUser').value || '').trim() || 'admin',
@@ -2222,6 +2492,12 @@ async function saveConfig() {
     archive_after_mb: Number($('#cfArchMB').value) || 0,
     archive_after_days: Number($('#cfArchDays').value) || 0,
     archive_dir: $('#cfArchDir').value.trim(),
+    backup_enable: $('#cfBkEnable').checked,
+    backup_hour: Number($('#cfBkHour').value) || 0,
+    backup_keep: Number($('#cfBkKeep').value) || 3,
+    backup_dir: $('#cfBkDir').value.trim(),
+    vacuum_enable: $('#cfVacuumEnable') ? $('#cfVacuumEnable').checked : false,
+    vacuum_hour: Number($('#cfVacuumHour') ? $('#cfVacuumHour').value : 4) || 0,
     ai_enable: $('#cfAIEnable').checked,
     ai_base_url: $('#cfAIBase').value.trim(),
     ai_model: $('#cfAIModel').value.trim(),
@@ -2378,6 +2654,16 @@ async function openDownload(opt) {
           { value: '1', label: '按设备拆分，打包成 ZIP（内含 _清单.csv）' },
         ],
       },
+      {
+        id: 'redact', label: '脱敏方式（只影响导出的文件，不修改库内日志）', value: '0',
+        options: [
+          { value: '0', label: '不脱敏（导出原始日志）' },
+          { value: '1', label: '轻度脱敏（仅密码 / Token / Authorization / JWT / URL 账密）' },
+          { value: '2', label: '标准脱敏（轻度 + 邮箱 / 手机号 / 证件卡号）' },
+          { value: '3', label: '强脱敏（标准 + IP/MAC/IPv6 / SSID / 序列号 / 分享ID / 文件路径 / 主机名别名）' },
+          { value: '4', label: '严格脱敏（强脱敏 + 哈希 / UUID / 长十六进制 / URL / 域名）' },
+        ],
+      },
     ],
     okText: '下载',
     danger: false,
@@ -2388,8 +2674,25 @@ async function openDownload(opt) {
   p.set('format', r.format);
   // 显式传 0/1：不传的话服务端对「全部设备」会默认拆包
   p.set('split', r.pack === '1' ? '1' : '0');
+  p.set('redact', r.redact || '0');
   if (opt.devKey) p.set('dev', opt.devKey);
   startDownload('api/logs/export?' + p.toString());
+}
+
+function openRewardModal() {
+  closeSide();
+  $('#modal').className = 'modal reward-modal';
+  $('#modal').innerHTML = `
+    <div style="display:flex;align-items:flex-start;gap:10px">
+      <div style="flex:1;min-width:0"><h3>赞赏作者</h3><div class="sub">如果日志中心帮到了你，欢迎扫码请作者喝杯咖啡</div></div>
+      <button class="modal-close" id="rewardClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="reward-box">
+      <img class="reward-img" src="reward.png" alt="赞赏码">
+      <div class="reward-tip">微信扫码赞赏 · 感谢支持</div>
+    </div>`;
+  showMaskEl($('#mask'));
+  $('#rewardClose').onclick = closeModal;
 }
 
 async function maintenance(action) {
@@ -2830,6 +3133,49 @@ function bindEvents() {
   $('#sSev').onchange = () => doSearch(true);
   $('#sRegex').onchange = () => doSearch(true);
   $('#sMore').onclick = () => doSearch(false);
+  $('#sCtxWin').onchange = () => {
+    state.ctxWindow = Number($('#sCtxWin').value) || 30;
+    toast(`上下文窗口已设为 ±${state.ctxWindow} 秒（展开日志后点「上下文」查看）`);
+  };
+  $('#sGroups').onclick = () => openGroupsModal();
+  $('#savedSel').onchange = () => {
+    const v = $('#savedSel').value;
+    if (v === '') return;
+    const q = state.savedQueries[Number(v)];
+    if (q) applySavedQuery(q);
+  };
+  $('#sSaveQ').onclick = async () => {
+    const r = await uiDialog({
+      title: '保存当前查询',
+      sub: '保存时间范围、设备、级别、关键词与正则开关；只保存在本机浏览器',
+      fields: [{ id: 'name', label: '查询名称', value: '', placeholder: '例如：核心路由 WAN 报错' }],
+      okText: '保存',
+    });
+    if (!r || !r.name.trim()) return;
+    const item = {
+      name: r.name.trim().slice(0, 60),
+      range: state.range || '24h',
+      host: $('#sHost').value || '',
+      sev: $('#sSev').value || '',
+      q: $('#sQ').value.trim(),
+      regex: $('#sRegex').checked,
+    };
+    state.savedQueries = state.savedQueries.filter(x => x.name !== item.name);
+    state.savedQueries.unshift(item);
+    state.savedQueries = state.savedQueries.slice(0, 30);
+    persistSavedQueries();
+    toast('已保存查询：' + item.name);
+  };
+  $('#sDelQ').onclick = async () => {
+    const v = $('#savedSel').value;
+    if (v === '') { toast('先在左侧下拉里选择要删除的已保存查询'); return; }
+    const q = state.savedQueries[Number(v)];
+    if (!q) return;
+    if (!(await uiConfirm('删除已保存查询「' + q.name + '」？', '删除'))) return;
+    state.savedQueries.splice(Number(v), 1);
+    persistSavedQueries();
+    toast('已删除');
+  };
   $('#sExport').onclick = () => {
     const p = new URLSearchParams(searchQS());
     p.delete('range'); // 范围在弹窗里选
@@ -2967,6 +3313,42 @@ function bindEvents() {
     } catch (e) { toast('归档失败：' + e.message, true); }
   };
   $('#archList').addEventListener('click', onArchiveListClick);
+  $('#bkReload').onclick = loadBackup;
+  $('#bkRun').onclick = async () => {
+    const btn = $('#bkRun');
+    btn.disabled = true; btn.textContent = '备份中…';
+    try {
+      const r = await api('backup', { action: 'run' });
+      const res = r.result || {};
+      if (r.ok) toast(`备份完成：${res.file}（${fmtSize(res.size_mb)}，quick_check=${res.integrity}${res.pruned ? '，清理旧备份 ' + res.pruned + ' 份' : ''}）`);
+      else toast('备份校验异常：' + (res.error || res.integrity || '未知错误'), true);
+      loadBackup();
+    } catch (e) { toast('备份失败：' + e.message, true); }
+    finally { btn.disabled = false; btn.textContent = '立即备份'; }
+  };
+  $('#bkList').addEventListener('click', async ev => {
+    const btn = ev.target.closest('[data-bk-del]');
+    if (!btn) return;
+    const name = btn.dataset.bkDel;
+    if (!(await uiConfirm('删除备份文件 ' + name + '？删除后无法恢复。', '删除'))) return;
+    try {
+      await api('backup', { action: 'delete', name });
+      toast('已删除');
+      loadBackup();
+    } catch (e) { toast('删除失败：' + e.message, true); }
+  });
+  if ($('#settingsNav')) {
+    $('#settingsNav').addEventListener('click', ev => {
+      const b = ev.target.closest('.settings-tab[data-sec]');
+      if (!b) return;
+      showSettingsSection(b.dataset.sec);
+    });
+  }
+  if ($('#rewardLink')) $('#rewardLink').onclick = openRewardModal;
+  $('#mute1h').onclick = () => saveAlertMute(Date.now() + 3600000, '已临时静音 1 小时');
+  $('#mute4h').onclick = () => saveAlertMute(Date.now() + 4 * 3600000, '已临时静音 4 小时');
+  $('#mute24h').onclick = () => saveAlertMute(Date.now() + 24 * 3600000, '已临时静音 24 小时');
+  $('#muteOff').onclick = () => saveAlertMute(0, '已取消临时静音');
   $('#mntPrune').onclick = () => maintenance('prune');
   $('#mntVacuum').onclick = () => maintenance('vacuum');
   $('#mntClear').onclick = async () => {
@@ -3064,11 +3446,9 @@ function bindEvents() {
     if (!ev.target.closest('#aiGoSettings')) return;
     closeAIChat();
     showView('settings');
+    showSettingsSection('ai', true);
     setTimeout(() => {
-      const card = Array.from(document.querySelectorAll('#view-settings .card')).find(x => {
-        const h = x.querySelector('h3');
-        return h && h.textContent.includes('AI 分析');
-      });
+      const card = document.querySelector('#view-settings .card[data-sec="ai"]');
       if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 350);
   });
@@ -3091,9 +3471,14 @@ function bindEvents() {
   bindEvents();
   const hash = (location.hash || '').replace('#', '');
   if (TITLES[hash]) state.view = hash;
-  try {
-    const st = await api('status');
+  // 先渲染页面骨架（不等 /api/status），状态胶囊随后异步补齐
+  loadSavedQueries();
+  showView(state.view || 'overview');
+  refreshDeviceOptions();
+  if (state.view !== 'overview') refreshSideStatus();
+  api('status').then(st => {
     const p = $('#healthPill');
+    if (!p) return;
     const bad = Object.entries(st.status || {}).filter(([, v]) => v !== '监听中');
     if (bad.length) {
       p.classList.add('warn');
@@ -3105,13 +3490,10 @@ function bindEvents() {
     state.aiReady = !!st.ai_ready;
     state.aiModel = st.ai_model || '';
     if ($('#aiAskBtn')) $('#aiAskBtn').title = state.aiReady ? `问 AI：分析设备报错原因（模型 ${state.aiModel || '已配置'}）` : '问 AI：需先在设置 → AI 分析与报告 配置模型';
-  } catch (e) {
+  }).catch(() => {
     const p = $('#healthPill');
     if (p) { p.classList.add('warn'); p.querySelector('span').textContent = '无法连接服务'; }
-  }
-  showView(state.view || 'overview');
-  refreshDeviceOptions();
-  refreshSideStatus();
+  });
   api('rules').then(r => {
     if ($('#sideRuleCount')) $('#sideRuleCount').textContent = (r.rules || []).length;
   }).catch(() => {});

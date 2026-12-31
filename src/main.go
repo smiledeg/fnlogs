@@ -70,15 +70,29 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ae.Start(ctx)
+	NewSilenceMonitor(store).Start(ctx)
 	go retentionLoop(ctx, store)
 	go archiveLoop(ctx, store)
 	go reportLoop(ctx, store)
+	go backupLoop(ctx, store)
+	go vacuumLoop(ctx, store)
 	go fnSyslogLoop(ctx, fnSys)
 
 	// 设备身份维护：采 MAC、合并「换 IP 的同一台设备」
 	workerStop := make(chan struct{})
-	store.startDeviceWorker(workerStop)
-	defer close(workerStop)
+	workerDone := store.startDeviceWorker(workerStop)
+
+	// 启动 5 分钟后在后台做一次主库完整性检查（每天最多一次；大库 quick_check 较重，
+	// 延后并限制频率，避免启动阶段和首屏请求、备份争抢 IO）
+	go func() {
+		select {
+		case <-time.After(5 * time.Minute):
+			if last := store.metaInt("integrity_last_ts"); last == 0 || time.Since(time.UnixMilli(last)) >= 24*time.Hour {
+				store.QuickCheckLive()
+			}
+		case <-ctx.Done():
+		}
+	}()
 
 	srv := &http.Server{
 		Handler:           app.Routes(),
@@ -133,6 +147,10 @@ func main() {
 	if *socket != "" {
 		_ = os.Remove(*socket)
 	}
+	// 关机顺序：先停采集监听并等采集 goroutine 退出 → 停设备维护 → 最后关数据库
+	ing.Close()
+	close(workerStop)
+	<-workerDone
 	if err := store.Close(); err != nil {
 		log.Printf("关闭数据库: %v", err)
 	}
@@ -243,28 +261,44 @@ func archiveLoop(ctx context.Context, s *Store) {
 	}
 }
 
-// retentionLoop 每 10 分钟按「保留天数 + 容量上限」裁剪一次。
+// retentionLoop 每 10 分钟按「保留天数 + 容量上限」裁剪一次，并清理过期告警/报告/用量、
+// 重算 devices.n、归档僵尸设备；磁盘可用空间低于 disk_warn_mb 时自动删除最旧日志。
 func retentionLoop(ctx context.Context, s *Store) {
+	run := func() {
+		cfg := getCfg()
+		n, err := s.EnforceRetention(cfg.RetentionDays, cfg.MaxDBMB)
+		if err != nil {
+			log.Printf("保留策略执行失败: %v", err)
+		} else if n > 0 {
+			log.Printf("保留策略清理 %d 条旧日志", n)
+		}
+		if n := s.CleanupRetentionExtras(cfg, time.Now()); n > 0 {
+			log.Printf("附加清理完成：共清理 %d 条过期记录", n)
+		}
+		if cfg.DiskWarnMB > 0 {
+			if free := DiskFreeMB(); free >= 0 && free < float64(cfg.DiskWarnMB) {
+				s.EnforceDiskFloor(cfg.DiskWarnMB)
+			}
+		}
+		// WAL 兜底回收：正常写入时 auto-checkpoint 不会截断文件，
+		// 长时间运行（尤其做过 VACUUM）会停在高水位，这里定期截断。
+		if w := s.WALSizeMB(); w > 128 {
+			s.checkpointWAL()
+			log.Printf("WAL 已截断（此前 %.0f MB）", w)
+		}
+	}
+	first := time.NewTimer(3 * time.Minute)
+	defer first.Stop()
 	t := time.NewTicker(10 * time.Minute)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-first.C:
+			run()
 		case <-t.C:
-			cfg := getCfg()
-			n, err := s.EnforceRetention(cfg.RetentionDays, cfg.MaxDBMB)
-			if err != nil {
-				log.Printf("保留策略执行失败: %v", err)
-			} else if n > 0 {
-				log.Printf("保留策略清理 %d 条旧日志", n)
-			}
-			// WAL 兜底回收：正常写入时 auto-checkpoint 不会截断文件，
-			// 长时间运行（尤其做过 VACUUM）会停在高水位，这里定期截断。
-			if w := s.WALSizeMB(); w > 128 {
-				s.checkpointWAL()
-				log.Printf("WAL 已截断（此前 %.0f MB）", w)
-			}
+			run()
 		}
 	}
 }

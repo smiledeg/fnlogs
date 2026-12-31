@@ -27,12 +27,25 @@ import (
 const macProbeInterval = 90 * time.Second
 
 // startDeviceWorker 周期性采集 MAC 并做归并
-func (s *Store) startDeviceWorker(stop <-chan struct{}) {
+// startDeviceWorker 启动设备身份维护协程；返回的 channel 在协程退出时关闭（关机时等待用）。
+func (s *Store) startDeviceWorker(stop <-chan struct{}) <-chan struct{} {
+	done := make(chan struct{})
 	go func() {
-		// 启动先跑一轮，之后按间隔
+		defer close(done)
+		// 启动 10 秒后再跑第一轮，避免与首屏加载争抢数据库
+		select {
+		case <-stop:
+			return
+		case <-time.After(10 * time.Second):
+		}
 		t := time.NewTicker(macProbeInterval)
 		defer t.Stop()
 		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			neigh := s.refreshMACs()
 			s.consolidateDevices(neigh)
 			select {
@@ -42,6 +55,7 @@ func (s *Store) startDeviceWorker(stop <-chan struct{}) {
 			}
 		}
 	}()
+	return done
 }
 
 // refreshMACs 从内核邻居表读取「IP → MAC」，并给还没有 MAC 的活跃设备发一次 ARP 探测。

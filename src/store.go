@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,8 +26,11 @@ import (
 type Store struct {
 	db *sql.DB
 
-	ch      chan Entry
-	closed  atomic.Bool
+	ch         chan Entry
+	closed     atomic.Bool
+	addMu      sync.RWMutex // 保护「检查 closed + 发送到 ch」与 Close 关闭 ch 之间不竞争
+	writerDone chan struct{}
+	abort      chan struct{} // 关机等待超时后通知 writer 放弃剩余队列直接退出
 	dropped atomic.Int64
 	ingested atomic.Int64
 	lastErr atomic.Value // string
@@ -44,12 +48,16 @@ type Store struct {
 	migrated        atomic.Bool
 	migratedCh      chan struct{}
 
-	rowsCache atomic.Int64 // 行数缓存（30 秒），归档/清空后失效
-	rowsAt    atomic.Int64
+	rowsCache      atomic.Int64 // 行数缓存（30 秒），归档/清空后失效
+	rowsAt         atomic.Int64
+	rowsRefreshing atomic.Bool
 
 	// 日志入库钩子（告警规则实时匹配用），由 AlertEngine 注册
 	hookMu   sync.RWMutex
 	onInsert func([]Entry)
+
+	// 已归档（僵尸）设备数量；>0 时入库会尝试恢复被清理设备保留的别名/图标
+	archivedN atomic.Int64
 }
 
 type aggKey struct {
@@ -98,7 +106,7 @@ func OpenStore(path string) (*Store, error) {
 	if err := db.Ping(); err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, ch: make(chan Entry, 65536), migratedCh: make(chan struct{})}
+	s := &Store{db: db, ch: make(chan Entry, 65536), migratedCh: make(chan struct{}), writerDone: make(chan struct{}), abort: make(chan struct{})}
 	if err := s.migrate(); err != nil {
 		return nil, err
 	}
@@ -386,6 +394,18 @@ func (s *Store) migrate() error {
 			format  TEXT NOT NULL DEFAULT '',
 			created INTEGER NOT NULL DEFAULT 0
 		)`,
+		`CREATE TABLE IF NOT EXISTS devices_archived (
+			host        TEXT NOT NULL DEFAULT '',
+			ip          TEXT NOT NULL DEFAULT '',
+			mac         TEXT NOT NULL DEFAULT '',
+			alias       TEXT NOT NULL DEFAULT '',
+			note        TEXT NOT NULL DEFAULT '',
+			icon        TEXT NOT NULL DEFAULT '',
+			silence_min INTEGER NOT NULL DEFAULT 0,
+			last_ts     INTEGER NOT NULL DEFAULT 0,
+			archived_ts INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY(host, ip)
+		)`,
 	}
 	for _, q := range stmts {
 		if _, err := s.db.Exec(q); err != nil {
@@ -410,10 +430,25 @@ func (s *Store) migrate() error {
 	if err := s.ensureColumn("rules", "merge_sec", "INTEGER NOT NULL DEFAULT 60"); err != nil {
 		return err
 	}
+	if err := s.ensureColumn("rules", "facility", "INTEGER NOT NULL DEFAULT -1"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("rules", "regex", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("devices", "silence_min", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := s.migrateStructure(); err != nil {
 		return err
 	}
-	return s.repairDevicesOnce()
+	if err := s.repairDevicesOnce(); err != nil {
+		return err
+	}
+	var archived int64
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM devices_archived`).Scan(&archived)
+	s.archivedN.Store(archived)
+	return nil
 }
 
 // ensureColumn 给老库补列（SQLite 没有 ADD COLUMN IF NOT EXISTS）
@@ -547,6 +582,9 @@ func (s *Store) migrateDeviceKey() error {
 
 // Add 投递一条日志；通道满时丢弃并计数（宁可丢日志也不拖垮 NAS）。
 func (s *Store) Add(e Entry) bool {
+	// 读锁保证「检查 closed」与「向 ch 发送」是原子的，避免 Close 同时 close(ch) 时 panic
+	s.addMu.RLock()
+	defer s.addMu.RUnlock()
 	if s.closed.Load() {
 		return false
 	}
@@ -560,6 +598,7 @@ func (s *Store) Add(e Entry) bool {
 }
 
 func (s *Store) writer() {
+	defer close(s.writerDone)
 	batch := make([]Entry, 0, 1024)
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
@@ -567,6 +606,12 @@ func (s *Store) writer() {
 	flush := func() {
 		if len(batch) == 0 {
 			return
+		}
+		select {
+		case <-s.abort:
+			batch = batch[:0]
+			return
+		default:
 		}
 		if err := s.insertBatch(batch); err != nil {
 			s.lastErr.Store(err.Error())
@@ -588,6 +633,8 @@ func (s *Store) writer() {
 			}
 		case <-tick.C:
 			flush()
+		case <-s.abort:
+			return
 		}
 	}
 }
@@ -630,8 +677,13 @@ func (s *Store) insertBatch(batch []Entry) error {
 	// 会被并成一条，IP 取最后一条、计数相加，导致设备页只剩一行。
 	devs := make(map[devAgg]*devVal, 16)
 
+	redactCfg := getCfg()
 	for i := range batch {
 		e := &batch[i]
+		// 入库前脱敏：msg 与 raw 同步替换敏感内容（所有写入通道都经过这里）
+		if len(redactCfg.RedactRules) > 0 {
+			redactEntry(e, redactCfg)
+		}
 		ts := e.TS.UnixMilli()
 		if e.TS.IsZero() {
 			ts = nowMs
@@ -648,7 +700,9 @@ func (s *Store) insertBatch(batch []Entry) error {
 		// 正常解析出来的 msg 就是原始报文的尾部，再存一份 raw 纯属重复（实测占 17% 空间）。
 		// 只有解析失败/格式异常（msg 不是 raw 的结尾）才保留原文，便于排查。
 		raw := e.Raw
-		if raw == "" || raw == e.Msg || (e.Msg != "" && strings.HasSuffix(raw, e.Msg)) {
+		// 正常解析出来的 raw 只是 msg 的超集时丢掉（省空间）；但被夹取未来时间的
+		// 日志以 orig_ts= 开头，raw 要保留下来记录原始时间戳。
+		if !e.KeepRaw && (raw == "" || raw == e.Msg || (e.Msg != "" && strings.HasSuffix(raw, e.Msg) && !strings.HasPrefix(raw, "orig_ts="))) {
 			raw = ""
 		}
 		if _, err := stmt.Exec(ts, nowMs, host, e.IP, e.App, e.Facility, e.Severity, e.Proto, e.Msg, raw); err != nil {
@@ -714,6 +768,28 @@ func (s *Store) insertBatch(batch []Entry) error {
 		}
 		if _, err := ipStmt.Exec(dk.host, dk.ip, d.first, d.last, d.n); err != nil {
 			return err
+		}
+	}
+
+	// 曾被清理的僵尸设备重新上报时，恢复它的别名 / 备注 / 图标 / 静音 / 沉默阈值
+	if s.archivedN.Load() > 0 {
+		for dk := range devs {
+			var mac, alias, note, icon string
+			var smin int
+			if err := tx.QueryRow(`SELECT mac,alias,note,icon,silence_min FROM devices_archived WHERE host=? AND ip=?`,
+				dk.host, dk.ip).Scan(&mac, &alias, &note, &icon, &smin); err == nil {
+				_, _ = tx.Exec(`UPDATE devices SET
+					alias=CASE WHEN alias='' THEN ? ELSE alias END,
+					note=CASE WHEN note='' THEN ? ELSE note END,
+					icon=CASE WHEN icon='' THEN ? ELSE icon END,
+					mac=CASE WHEN mac='' THEN ? ELSE mac END,
+					silence_min=CASE WHEN silence_min=0 THEN ? ELSE silence_min END
+					WHERE host=? AND ip=?`, alias, note, icon, mac, smin, dk.host, dk.ip)
+				_, _ = tx.Exec(`DELETE FROM devices_archived WHERE host=? AND ip=?`, dk.host, dk.ip)
+				if n := s.archivedN.Add(-1); n < 0 {
+					s.archivedN.Store(0)
+				}
+			}
 		}
 	}
 
@@ -1006,6 +1082,83 @@ func (s *Store) searchRegex(f Filter) ([]Entry, bool, error) {	re, err := compil
 	return out, hasMore, nil
 }
 
+// ContextAround 返回某条日志前后 ±window 秒内的日志（按时间正序），用于检索页上下文查看。
+func (s *Store) ContextAround(id int64, windowSec int) ([]Entry, error) {
+	if windowSec <= 0 {
+		windowSec = 30
+	}
+	if windowSec > 300 {
+		windowSec = 300
+	}
+	var ts int64
+	if err := s.db.QueryRow(`SELECT ts FROM logs WHERE id=?`, id).Scan(&ts); err != nil {
+		return nil, errNotFound
+	}
+	from, to := ts-int64(windowSec)*1000, ts+int64(windowSec)*1000
+	rows, err := s.db.Query(`SELECT l.id,l.ts,l.host,l.ip,l.app,l.facility,l.severity,l.proto,l.msg
+		FROM logs l WHERE l.ts>=? AND l.ts<=? ORDER BY l.ts ASC, l.id ASC LIMIT 500`, from, to)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanEntries(rows, 100)
+}
+
+type NameCount struct {
+	Name string `json:"name"`
+	N    int64  `json:"n"`
+}
+
+type FacilityCount struct {
+	Facility int    `json:"facility"`
+	Name     string `json:"name"`
+	N        int64  `json:"n"`
+}
+
+type GroupStats struct {
+	Apps       []NameCount     `json:"apps"`
+	Facilities []FacilityCount `json:"facilities"`
+}
+
+// GroupCounts 在当前筛选条件（时间/设备/级别/关键词）下按 app 与 facility 分组计数，用于检索页统计。
+func (s *Store) GroupCounts(f Filter) (*GroupStats, error) {
+	f.Regex = false
+	where, args := f.where(true)
+	out := &GroupStats{Apps: []NameCount{}, Facilities: []FacilityCount{}}
+
+	q := `SELECT l.app, COUNT(*) FROM logs l` + where + ` GROUP BY l.app ORDER BY COUNT(*) DESC LIMIT 30`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var name string
+		var n int64
+		if err := rows.Scan(&name, &n); err == nil {
+			if strings.TrimSpace(name) == "" {
+				name = "(无程序)"
+			}
+			out.Apps = append(out.Apps, NameCount{Name: name, N: n})
+		}
+	}
+	rows.Close()
+
+	q2 := `SELECT l.facility, COUNT(*) FROM logs l` + where + ` GROUP BY l.facility ORDER BY COUNT(*) DESC LIMIT 30`
+	rows2, err := s.db.Query(q2, args...)
+	if err != nil {
+		return out, nil
+	}
+	for rows2.Next() {
+		var fac int
+		var n int64
+		if err := rows2.Scan(&fac, &n); err == nil {
+			out.Facilities = append(out.Facilities, FacilityCount{Facility: fac, Name: facName(fac), N: n})
+		}
+	}
+	rows2.Close()
+	return out, nil
+}
+
 func scanEntries(rows *sql.Rows, capHint int) ([]Entry, error) {
 	out := make([]Entry, 0, capHint)
 	for rows.Next() {
@@ -1111,8 +1264,19 @@ type Overview struct {
 	Severity  map[int]int64 `json:"severity"`
 	TopHosts  []HostCount  `json:"top_hosts"`
 	Recent    []Entry      `json:"recent"`
-	Retention int          `json:"retention_days"`
-	MaxDBMB   int          `json:"max_db_mb"`
+	Retention  int          `json:"retention_days"`
+	MaxDBMB    int          `json:"max_db_mb"`
+	DiskFreeMB float64      `json:"disk_free_mb"`
+	DiskWarnMB int          `json:"disk_warn_mb"`
+	DiskLow    bool         `json:"disk_low"`
+	TopSources []SourceCount `json:"top_sources"`
+}
+
+type SourceCount struct {
+	Host    string `json:"host"`
+	IP      string `json:"ip"`
+	N       int64  `json:"n"`
+	Dropped int64  `json:"dropped"`
 }
 
 func (s *Store) Overview() (*Overview, error) {
@@ -1219,6 +1383,21 @@ func (s *Store) Overview() (*Overview, error) {
 	cfg := getCfg()
 	o.Retention = cfg.RetentionDays
 	o.MaxDBMB = cfg.MaxDBMB
+	if free := diskFreeForPath(varDir); free >= 0 {
+		o.DiskFreeMB = float64(free) / 1048576
+	}
+	o.DiskWarnMB = cfg.DiskWarnMB
+	o.DiskLow = cfg.DiskWarnMB > 0 && o.DiskFreeMB > 0 && o.DiskFreeMB < float64(cfg.DiskWarnMB)
+	// 最近 5 分钟各来源入库量（「谁在刷屏」榜单）
+	if rows, err := s.db.Query(`SELECT host, ip, COUNT(*) FROM logs WHERE ts >= ? GROUP BY host, ip ORDER BY COUNT(*) DESC LIMIT 10`, now.Add(-5*time.Minute).UnixMilli()); err == nil {
+		for rows.Next() {
+			var sc SourceCount
+			if rows.Scan(&sc.Host, &sc.IP, &sc.N) == nil {
+				o.TopSources = append(o.TopSources, sc)
+			}
+		}
+		rows.Close()
+	}
 	return o, nil
 }
 
@@ -1268,12 +1447,13 @@ type Device struct {
 	Alias    string   `json:"alias"`
 	Note     string   `json:"note"`
 	Muted    bool     `json:"muted"`
-	Icon     string   `json:"icon"` // ''=自动；'builtin:<id>'；或 data:image/... 上传图标
-	IPs      []string `json:"ips,omitempty"` // 这台设备用过的 IP（含当前）
+	Icon       string   `json:"icon"` // ''=自动；'builtin:<id>'；或 data:image/... 上传图标
+	SilenceMin int      `json:"silence_min"` // 设备沉默阈值覆盖：0=用全局；>0=自定义分钟数；<0=该设备不告警
+	IPs        []string `json:"ips,omitempty"` // 这台设备用过的 IP（含当前）
 }
 
 func (s *Store) Devices() ([]Device, error) {
-	rows, err := s.db.Query(`SELECT host, ip, mac, first_ts, last_ts, n, alias, note, muted, icon FROM devices ORDER BY last_ts DESC`)
+	rows, err := s.db.Query(`SELECT host, ip, mac, first_ts, last_ts, n, alias, note, muted, icon, COALESCE(silence_min,0) FROM devices ORDER BY last_ts DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1282,7 +1462,7 @@ func (s *Store) Devices() ([]Device, error) {
 	for rows.Next() {
 		var d Device
 		var muted int
-		if err := rows.Scan(&d.Host, &d.IP, &d.MAC, &d.First, &d.Last, &d.N, &d.Alias, &d.Note, &muted, &d.Icon); err != nil {
+		if err := rows.Scan(&d.Host, &d.IP, &d.MAC, &d.First, &d.Last, &d.N, &d.Alias, &d.Note, &muted, &d.Icon, &d.SilenceMin); err != nil {
 			return nil, err
 		}
 		d.Muted = muted != 0
@@ -1292,17 +1472,45 @@ func (s *Store) Devices() ([]Device, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// 补上每台设备用过的 IP（换过 IP 的会在历史表里留下记录）
+	// 补上每台设备用过的 IP（换过 IP 的会在历史表里留下记录）——一次性查出按 MAC 分组，避免 N+1 查询
+	histByMAC := map[string][]string{}
+	if hrows, herr := s.db.Query(`SELECT mac, ip FROM device_ips WHERE mac<>'' ORDER BY last_ts DESC`); herr == nil {
+		for hrows.Next() {
+			var mac, ip string
+			if hrows.Scan(&mac, &ip) == nil && ip != "" && len(histByMAC[mac]) < 12 {
+				histByMAC[mac] = append(histByMAC[mac], ip)
+			}
+		}
+		hrows.Close()
+	}
 	for i := range out {
-		hist, _ := s.deviceIPHistory(out[i].Host, out[i].MAC)
-		if len(hist) > 0 {
-			out[i].IPs = hist
+		if out[i].MAC != "" {
+			if hist := histByMAC[out[i].MAC]; len(hist) > 0 {
+				out[i].IPs = hist
+			}
 		}
 	}
 	return out, nil
 }
 
 
+
+// KnownHosts 返回已知设备（用于导出强脱敏时给主机名分配稳定别名）。
+func (s *Store) KnownHosts() ([]DevRef, error) {
+	rows, err := s.db.Query(`SELECT host, ip FROM devices`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DevRef
+	for rows.Next() {
+		var h, ip string
+		if rows.Scan(&h, &ip) == nil {
+			out = append(out, DevRef{Host: h, IP: ip})
+		}
+	}
+	return out, rows.Err()
+}
 
 // CountDevices 返回筛选范围内涉及的设备数（用于决定「全部导出」要不要拆包）
 func (s *Store) CountDevices(f Filter) int64 {
@@ -1363,21 +1571,32 @@ func (s *Store) ResolveDeviceKey(key string) (host, ip string, ok bool) {
 	return "", "", false
 }
 
-// UpdateDevice 更新设备信息；icon 为 nil 表示保持原图标不变（如静音开关只改 muted）。
-func (s *Store) UpdateDevice(host, ip, alias, note string, icon *string, muted bool) (int64, error) {
+// UpdateDevice 更新设备信息；icon 为 nil 表示保持原图标不变（如静音开关只改 muted）；
+// silenceMin 为 nil 表示保持原沉默阈值不变。
+func (s *Store) UpdateDevice(host, ip, alias, note string, icon *string, muted bool, silenceMin *int) (int64, error) {
 	m := 0
 	if muted {
 		m = 1
 	}
-	var res interface {
-		RowsAffected() (int64, error)
-	}
-	var err error
+	sets := []string{"alias=?", "note=?", "muted=?"}
+	args := []any{alias, note, m}
 	if icon != nil {
-		res, err = s.db.Exec(`UPDATE devices SET alias=?, note=?, icon=?, muted=? WHERE host=? AND ip=?`, alias, note, *icon, m, host, ip)
-	} else {
-		res, err = s.db.Exec(`UPDATE devices SET alias=?, note=?, muted=? WHERE host=? AND ip=?`, alias, note, m, host, ip)
+		sets = append(sets, "icon=?")
+		args = append(args, *icon)
 	}
+	if silenceMin != nil {
+		v := *silenceMin
+		if v < -1 {
+			v = 0
+		}
+		if v > 10080 {
+			v = 10080
+		}
+		sets = append(sets, "silence_min=?")
+		args = append(args, v)
+	}
+	args = append(args, host, ip)
+	res, err := s.db.Exec(`UPDATE devices SET `+strings.Join(sets, ", ")+` WHERE host=? AND ip=?`, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -1539,22 +1758,61 @@ func (s *Store) WALSizeMB() float64 {
 	return float64(fi.Size()) / (1024 * 1024)
 }
 
-// RowCount 真实日志条数（hourly 是累加表，删除/归档后不会回退，不能拿来当行数）
+// computeRowCount 真正做一次 COUNT(*) 并刷新内存缓存与 meta 快照。
+func (s *Store) computeRowCount() {
+	var n int64
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM logs`).Scan(&n); err != nil {
+		return
+	}
+	s.rowsCache.Store(n)
+	s.rowsAt.Store(time.Now().Unix())
+	s.setMetaStr("logs_count", strconv.FormatInt(n, 10))
+}
+
+// refreshRowCountAsync 后台异步重算行数（同一时间只跑一个），不阻塞接口响应。
+func (s *Store) refreshRowCountAsync() {
+	if !s.rowsRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.rowsRefreshing.Store(false)
+		if s.closed.Load() {
+			return
+		}
+		s.computeRowCount()
+	}()
+}
+
+// RowCount 真实日志条数（hourly 是累加表，删除/归档后不会回退，不能拿来当行数）。
+// 大库 COUNT(*) 很慢，这里采用 stale-while-revalidate：优先返回内存/上次落盘的快照，
+// 过期后在后台异步重算，避免启动首屏或接口被全表 COUNT 卡住。
 func (s *Store) RowCount() int64 {
 	now := time.Now().Unix()
-	if now-s.rowsAt.Load() < 30 {
-		return s.rowsCache.Load()
+	at := s.rowsAt.Load()
+	if at == 0 {
+		// 首次调用（刚启动）：用上次运行落盘的快照，避免同步 COUNT(*)；后台立即校准
+		if v, err := strconv.ParseInt(strings.TrimSpace(s.metaStr("logs_count")), 10, 64); err == nil && v >= 0 {
+			s.rowsCache.Store(v)
+			s.rowsAt.Store(now - 30) // 标记过期：本次返回快照并在后台刷新
+			s.refreshRowCountAsync()
+			return v
+		}
+		// 没有快照（首次升级）：先用 O(1) 的 MAX(id) 占位，后台马上校准为真实条数
+		var maxID int64
+		_ = s.db.QueryRow(`SELECT COALESCE(MAX(id),0) FROM logs`).Scan(&maxID)
+		s.rowsCache.Store(maxID)
+		s.rowsAt.Store(now - 30)
+		s.refreshRowCountAsync()
+		return maxID
 	}
-	var n int64
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM logs`).Scan(&n); err == nil {
-		s.rowsCache.Store(n)
-		s.rowsAt.Store(now)
+	if now-at >= 30 {
+		s.refreshRowCountAsync()
 	}
 	return s.rowsCache.Load()
 }
 
-// InvalidateRows 删除/归档后让行数缓存立即失效
-func (s *Store) InvalidateRows() { s.rowsAt.Store(0) }
+// InvalidateRows 删除/归档后让行数缓存立即失效（保留旧值用于即时返回，后台异步重算）
+func (s *Store) InvalidateRows() { s.rowsAt.Store(time.Now().Unix() - 31) }
 
 func (s *Store) Stats() (map[string]any, error) {
 	out := map[string]any{
@@ -1578,8 +1836,22 @@ func (s *Store) Close() error {
 	if s.closed.Swap(true) {
 		return nil
 	}
+	// 先拿写锁等所有正在进行的 Add 完成后关闭通道，之后 writer 会把剩余批次落盘再退出
+	s.addMu.Lock()
 	close(s.ch)
-	time.Sleep(400 * time.Millisecond)
+	s.addMu.Unlock()
+	select {
+	case <-s.writerDone:
+	case <-time.After(2 * time.Second):
+		// 队列里积压太多（关机瞬间洪峰）时不再硬等：通知 writer 放弃剩余队列直接退出
+		log.Printf("写入队列未在 2 秒内清空，放弃剩余积压并退出")
+		close(s.abort)
+		select {
+		case <-s.writerDone:
+		case <-time.After(1500 * time.Millisecond):
+			log.Printf("等待写入协程退出超时，继续关闭数据库")
+		}
+	}
 	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	return s.db.Close()
 }
